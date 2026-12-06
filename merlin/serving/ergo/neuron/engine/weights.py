@@ -155,29 +155,6 @@ class ShardWeights:
         if not subset:
             assert self.layers == list(range(len(self.layers))), "v0 ops number layers 0..L-1: load a prefix"
         self.w, self.stats = load_shards(shard_dir, rank, self.layers, device=None, readers=readers, log=log)
-        from .moe_kl import shared_group
-        if shared_group() and self.layers:  # shared expert over the group's attn_tp ranks: read the m shard ranks'
-            m = layout.dense_tp // layout.attn_tp  # slices that make up this rank's attn_tp slice (moe agent)
-            ti = layout.attn_coords(rank)[2]
-            keep = names_pred(self.layers)
-            pick = lambda nm: keep(nm) and nm.rsplit(".", 1)[-1] in ("up", "down") and ".shared." in nm  # noqa: E731
-            from merlin.serving.ergo.weights.shard import load_rank
-            got = [load_rank(shard_dir, ti * m + j, device=None, names=pick, readers=readers) for j in range(m)]
-            self._sh_group = {}
-            for i in self.layers:
-                Lp = f"L{i}."
-                if Lp + "shared.up" in got[0]:
-                    self._sh_group[Lp] = dict(up=[g_[Lp + "shared.up"] for g_ in got],
-                                             down=[g_[Lp + "shared.down"] for g_ in got])
-        if layout.moe_tp > 1:  # expert-TP cells placed off the shard dir's linear numbering (moe agent: moe_etp.py)
-            from .moe_etp import moe_shard_rank
-            src = moe_shard_rank(layout, rank)
-            if src != rank and self.layers:
-                keep = names_pred(self.layers)
-                pick = lambda n: (keep(n) and ".moe." in n  # noqa: E731
-                                  and n.rsplit(".", 1)[1] in ("up", "up_scale", "down", "down_scale", "expert_norm"))
-                from merlin.serving.ergo.weights.shard import load_rank
-                self.w.update(load_rank(shard_dir, src, device=None, names=pick, readers=readers))
         self.emb_table = emb if emb is not None else HostEmbedding(fp8_dir or fp8_dir_of(shard_dir)).table
         c = cfg
         self.D, self.Hq, self.Hkv, self.H = c.head_dim, c.num_attention_heads, c.num_key_value_heads, c.hidden_size
@@ -235,18 +212,6 @@ class ShardWeights:
             self._expect(name, r0, r1, a * tq * D, (a + 1) * tq * D)
             return self._rec(name, self.w[L + "attn.wo"])
         n = self.layout.dense_tp
-        if rest in ("shared_up_T", "shared_down") and getattr(self, "_sh_group", None):
-            # shared expert over the group's attn_tp ranks (moe agent: moe_kl.shared_group): the slices of the
-            # shard ranks covering this rank's attn_tp slice, concatenated
-            m = n // self.layout.attn_tp
-            ti = self.layout.attn_coords(self.rank)[2]
-            Fs = self.cfg.shared_intermediate_size // self.layout.attn_tp
-            self._expect(name, r0, r1, ti * Fs, (ti + 1) * Fs)
-            parts = self._sh_group[L]
-            t = torch.cat([u.t() for u in parts["up"]], 0).contiguous() if rest == "shared_up_T" else \
-                torch.cat(parts["down"], 0).contiguous()
-            assert t.shape[0] == Fs, (t.shape, Fs, m)
-            return self._rec(name, t)
         if rest in ("shared_up_T", "shared_down"):
             Fs = self.cfg.shared_intermediate_size // n
             self._expect(name, r0, r1, self.di * Fs, (self.di + 1) * Fs)

@@ -740,33 +740,14 @@ def decode_gather_dyn_kernel(qT, K, V, pagesR, lens, trips=None, Ks=None, Vs=Non
     return o_out, m_out, l_out
 
 
-# Interim (2026-12-03): the engine's CP decode hung at the first token of global page 1 (j202 / j204) when ranks of
-# one region picked different kernels (per-rank prefer_dyn; static-only passes). The kernel alone passes those exact
-# shapes on device (j205: B 1, n 128, lens 0 / 1 / 128 / 129, single core, EXEC_TIMEOUT 60). prefer_dyn returns False
-# until the engine's rank-uniform pick lands and dyn is re-checked in-region; ERGO_DECODE_DYN=1 re-enables it.
-DYN_ENABLED = __import__("os").environ.get("ERGO_DECODE_DYN", "0") == "1"
-
-
 def decode_gather_cost_ms(lens, n_pages: int, n_prg: int = 2) -> tuple[float, float]:
-    """Device-fitted per-launch cost (ms; jobs j182 / j194, H 4-8, within ~8 %) of (static decode_gather at the bucket
-    n_pages, decode_gather_dyn U=1) over per-rank key counts `lens`: static 0.05 + 0.0227 per bucket fold per program;
-    dyn 0.02 + 0.017 per row (its loop) + 0.039 per iteration (ceil(folds_b / 2) per row)."""
+    """Device-fitted per-launch cost (ms, H 4-8) of (static decode_gather at n_pages, decode_gather_dyn U=1)."""
     lens = [int(x) for x in lens]
     nf = max(1, n_pages // PAGE)
     static = 0.05 + 0.0227 * len(lens) * nf / n_prg
     folds = [min(nf, -(-x // (PAGE * PAGE))) for x in lens]
     dyn = 0.02 + 0.017 * len(lens) + 0.039 * sum(-(-f // n_prg) for f in folds)
     return static, dyn
-
-
-def prefer_dyn(lens, n_pages: int) -> bool:
-    """Use decode_gather_dyn for this batch (else decode_gather): dyn wins when the static bucket wastes folds
-    (mixed lengths, padded rows, long C1 rows); static wins for uniform or short rows (dyn pays ~17 us per row loop
-    and ~39 us per iteration vs 22.7 us per static fold)."""
-    if not DYN_ENABLED:
-        return False
-    static, dyn = decode_gather_cost_ms(lens, n_pages)
-    return dyn < static
 
 
 def gather_args_dyn(q, K_pool, V_pool, table, lens, n_pages: int, host_trips: bool = False, Ks=None, Vs=None,

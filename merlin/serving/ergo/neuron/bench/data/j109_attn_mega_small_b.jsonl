@@ -1,6 +1,0 @@
-{"op": "decode_mega", "B": 1, "tq": 8, "ctx": 16384, "check": true, "check_rel_err": 0.0030541946180164814, "check_k_err": 0.015625, "check_ok": true, "compile_s": 0.0, "device_ms": 0.19275799999999998, "p90_ms": 0.194717, "n_launch": 1, "min_ms": 0.188597, "ok": true, "core": "0", "wall_s": 15.2}
-{"op": "decode_mega", "B": 3, "tq": 8, "ctx": 20000, "check": true, "check_rel_err": 0.003152495715767145, "check_k_err": 0.015625, "check_ok": true, "compile_s": 0.0, "device_ms": 0.2588685, "p90_ms": 0.264756, "n_launch": 1, "min_ms": 0.255893, "ok": true, "core": "0", "wall_s": 4.1}
-{"op": "decode_mega", "B": 1, "tq": 8, "ctx": 65536, "compile_s": 2.4, "device_ms": 0.2383815, "p90_ms": 0.240491, "n_launch": 1, "min_ms": 0.233919, "ok": true, "core": "0", "wall_s": 3.6}
-{"op": "decode_mega", "B": 1, "tq": 8, "ctx": 1048576, "compile_s": 9.8, "device_ms": 1.0281945, "p90_ms": 1.030212, "n_launch": 1, "min_ms": 1.021503, "ok": true, "core": "0", "wall_s": 12.5}
-{"op": "decode_mega", "B": 2, "tq": 8, "ctx": 262144, "compile_s": 5.8, "device_ms": 0.610405, "p90_ms": 0.616016, "n_launch": 1, "min_ms": 0.604428, "ok": true, "core": "0", "wall_s": 7.7}
-{"op": "decode_global_v2", "B": 2, "tq": 8, "ctx": 262144, "compile_s": 6.9, "device_ms": 0.5950314999999999, "p90_ms": 0.596968, "n_launch": 1, "min_ms": 0.59037, "ok": true, "core": "0", "wall_s": 8.9}

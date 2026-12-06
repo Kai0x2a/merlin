@@ -110,7 +110,7 @@ def test_cp_decode_real_row_buckets_warmed():
 
     from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
 
-    fake = types.SimpleNamespace(cp=4, dp=4, options={"block": 16, "moe_impl": "torch"})
+    fake = types.SimpleNamespace(cp=4, dp=4, options={"block": 16})
     ops = types.SimpleNamespace(cp=4, shape_key=functools.partial(NeuronOps.shape_key, fake),
                                 warmup_ctx=functools.partial(NeuronOps.warmup_ctx, fake))
     prof = S.PROFILES["C1"]
@@ -131,7 +131,7 @@ def test_warmup_plan_bounded():
 
     from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
 
-    fake = types.SimpleNamespace(cp=4, dp=4, options={"block": 16, "moe_impl": "torch"})
+    fake = types.SimpleNamespace(cp=4, dp=4, options={"block": 16})
     ops = types.SimpleNamespace(cp=4, shape_key=functools.partial(NeuronOps.shape_key, fake),
                                 warmup_ctx=functools.partial(NeuronOps.warmup_ctx, fake))
     cases, _ = WU.plan(S.PROFILES["C1"], ops, max_context=16384, groups=4)

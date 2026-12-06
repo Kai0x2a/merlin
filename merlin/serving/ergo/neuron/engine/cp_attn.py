@@ -30,36 +30,14 @@ from .stripes import tokens_upto
 
 PAGE = 128
 M_EMPTY = -1.0e4  # running-max floor of a partial without keys (decode_gather's M_INIT)
-FLAT_PAGES = int(os.environ.get("ERGO_CP_FLAT_PAGES", "256"))  # prefill: local key pages per flat-kernel call
-# SP prefill steps in block regions (the chunk loop is inside the region): one fixed chunk size, so the region's graph
-# depends on the context only via the chunk count (1 up to 1024 pages per rank = 512k tokens at CP4, 2 up to 1M); set
-# by NeuronOps when block_prefill > 1 (0 = the per-step bucket)
+FLAT_PAGES = 256
 BLOCK_SP_C = 0
-FLAT_DQ = False  # attn (option cp_flat_dq): FP8 prefill chunks gathered + dequantized in one kernel (kv_pages)
-# attn: FP8 global KV pool storage (neuron_ops allocates it): "f8" = float8_e4m3fn [slots, 1, D] (the KV write is an
-# index_copy_ of the fp8 rows as they are: j393 0.024 ms per K + V write, byte-exact), "u8" = uint8 (j386: index_copy_
-# of the rows' uint8 view into a uint8 pool 2.46 ms per layer). Same bytes; the kernels read either as fp8. (j393: on
-# device, a float8 -> uint8 .view() feeding a kernel or an int32 view is a value convert, not a bitcast: the int32-word
-# pool and the uint8 NKI scatter got the values as integers, negatives as 0.)
-KV8_STORE = os.environ.get("ERGO_KV8_STORE", "f8")
-# attn (default on; ERGO_CP_SPL_MERGE=0 = the two-part split step): a decode step with split pages attends in ONE part: rank (g, u) takes
-# H 8 (both pair members' heads) over its parity half of each row's replicated pages (both members hold them) plus its
-# split pages, instead of H 4 over all replicated pages + H 8 over the split pages in two kernel calls (j396: the second
-# call costs ~0.6-1.5 ms per global layer, mostly per-row cost). The partials take the split part's exchange.
-SPL_MERGE = os.environ.get("ERGO_CP_SPL_MERGE", "1") == "1"  # on (j418 merge-on cp_check 12/12; j407 -1.7 ms / layer)
-# attn (batched DSPARK, default 0 = off): a decode step whose rows include a sequence's consecutive verify pieces reads
-# each sequence's pages ONCE per fold: the pieces (runs of rows of one rid at consecutive positions, up to S) become
-# one group of S kernel rows over the longest piece's page table (decode_gather_dyn S; per-row lens keep the block
-# causal). Plain rows are groups of one real row (Bt / S + dp (S - 1) groups: always room). Only for dyn parts of steps
-# with a verify block.
+FLAT_DQ = False
+KV8_STORE = "f8"
+SPL_MERGE = True
 SHARED_S = int(os.environ.get("ERGO_CP_SHARED_S", "0") or 0)
-# decode_gather_dyn's loop for a shared part without plain-row room (G = Bt / S): "merged" = one loop over all groups
-# (j421: 16 blocks x 4 at 128k FP8 1.80 vs 2.27 ms per layer; worse with padded groups, j422), "rows" = one per group
 SHARED_LOOP = os.environ.get("ERGO_CP_SHARED_LOOP", "rows")
-# decode_gather_dyn in CP decode (picked rank-uniformly by cost, _part_shape): ON; ERGO_DECODE_DYN=0 = static only. The
-# j202 / j204 hang was a per-rank pick (one rank switching kernel alone); j208 (4 layers, sp_prefill, EXEC_TIMEOUT 60):
-# static and dyn forced on every rank (cp_fixed_pages=2048) both pass the 300-token decode probe and lengths 1..70000
-CP_DYN = os.environ.get("ERGO_DECODE_DYN", "1") == "1"
+CP_DYN = True
 
 _K: dict = {}
 
@@ -245,8 +223,7 @@ def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, d
     return out
 
 
-def prefill_index(per_group: list, Tq: int, smap, g: int, u: int, gp: int, device: bool,
-                  batch_sp: bool = False) -> dict:
+def prefill_index(per_group: list, Tq: int, smap, g: int, u: int, gp: int, device: bool) -> dict:
     """per_group[g'] = the launch's prefill SeqRows of group g', or None; rows (g', i) -> gathered row g' * Tq + i.
     -> wslot [cp*Tq] (write slots) and `chunks`: [(part, g', pages [C] int32, bmax [Tq] fp32)]: this rank's local keys
     of group g''s sequence up to the chunk end in part "rep" / "spl", C pages per chunk (C = min(power of two >= the
@@ -299,40 +276,7 @@ def prefill_index(per_group: list, Tq: int, smap, g: int, u: int, gp: int, devic
                 bm = torch.clamp(nl[gg] - c * C * PAGE, 0, C * PAGE) if nl[gg] is not None else torch.zeros(Tq)
                 chunks.append((name, gg, pg, bm))
     spl = smap.sp > 1 and any(s is not None and (s.end - 1) // PAGE >= smap.j0 for s in per_group)  # same on all ranks
-    out = dict(wslot=wslot, chunks=chunks, spl=spl, rep=smap.R > 0)
-    if batch_sp and sum(x is not None for x in per_group) > 1 and len({x.rid for x in per_group if x is not None}) == 1:
-        out["spc"] = _sp_chunks(parts, span, per_group, Tq, gp)
-    return out
-
-
-def _sp_chunks(parts, span, per_group, Tq: int, gp: int) -> list:
-    """attn (option cp_prefill_flat, an SP step: one request's pieces over the groups): per part, ONE key-chunk plan
-    for all groups' rows -> [(part, pages [NCb, C] int32, bmax [NCb, ng*Tq] fp32)]. The groups' local page lists are
-    prefixes of the longest (the same sequence, later piece ends), so chunk c of every group is chunk c of the longest
-    list with the group's own bounds (bmax as prefill_index's per-group chunks). C as prefill_index; the chunk count
-    from the longest list over all ranks (span), bucketed to a power of two (rank-uniform; few graphs); padding chunks:
-    scratch pages, bmax 0."""
-    ng = len(per_group)
-    out = []
-    for name, (locs, nl) in parts.items():
-        if not any(span[name]):
-            continue
-        C = min(pow2_at_least(max(span[name]), 4), FLAT_PAGES)
-        if BLOCK_SP_C:
-            C = BLOCK_SP_C
-        NC = pow2_at_least(-(-max(span[name]) // C), 1)
-        x = max(locs, key=len)
-        pg = torch.full((NC, C), gp - 1, dtype=torch.int32)
-        bm = torch.zeros(NC, ng * Tq)
-        for c in range(NC):
-            part = x[c * C:(c + 1) * C]
-            if part:
-                pg[c, :len(part)] = torch.tensor(part, dtype=torch.int32)
-            for gg in range(ng):
-                if nl[gg] is not None:
-                    bm[c, gg * Tq:(gg + 1) * Tq] = torch.clamp(nl[gg] - c * C * PAGE, 0, C * PAGE)
-        out.append((name, pg, bm))
-    return out
+    return dict(wslot=wslot, chunks=chunks, spl=spl, rep=smap.R > 0)
 
 
 # ------------------------------------------------------------------------------------------------ partials
@@ -361,22 +305,6 @@ def lse_merge(o, m, l, dim: int = 0):
     """Normalised merge of partials along `dim` (rows without any key -> 0)."""
     O, _, L = lse_combine(o, m, l, dim)
     return O / torch.where(L > 0, L, torch.ones_like(L))[..., None]
-
-
-QKV1 = os.environ.get("ERGO_CP_QKV1", "1") == "1"  # CP decode: one [q | k | v] all-gather (19cd242); 0 = three (A/B)
-
-
-def kv_dep(idx, Kp, Vp, wslot):
-    """Debug option attn_kv_dep (multi-row block bug, suspected read-after-write hazard on the pool inside one region):
-    `idx` (the pool read indices) made data-dependent on this step's pool writes: the written rows are read back and
-    reduced, and a flag that is always 0 (|nan_to_num(sum)| never exceeds the fp32 max) is added to the indices, so
-    the attention gather cannot be scheduled before the index_copy_ into the pool."""
-    s = Kp.index_select(0, wslot).float().sum() + Vp.index_select(0, wslot).float().sum()
-    return idx + (torch.nan_to_num(s).abs() > 3.5e38).to(idx.dtype)
-
-
-def _dep_part(P_, Kp, Vp, wslot):
-    return {k_: (kv_dep(v_, Kp, Vp, wslot) if k_ in ("kslot", "pagesR", "pagesT") else v_) for k_, v_ in P_.items()}
 
 
 def _f32(t, sc):
@@ -667,23 +595,12 @@ def _gather_q(q, scale, dtype, spl: bool, hsel, ag):
 
 
 def cp_decode_body(x, rows, orows, w_norm, wqkv, q_norm, k_norm, wo_T, Kp, Vp, a_out, ix, *, B: int, tq: int, D: int,
-                   cp: int, eps: float, scale: float, impl: str, mm, ar, ag, a2a, sp: int = 1, sc=None, place=None,
-                   kv_dep_: bool = False, cp_stub: str = ""):
+                   cp: int, eps: float, scale: float, impl: str, mm, ar, ag, a2a, sp: int = 1, sc=None):
     """One global layer, the step's decode rows (B per group, padded): see the module docstring. ix["rep"] / ix["spl"]
-    select the parts (stripes.StripeMap); a part attends only its rows with keys (`ridx`).
-    cp_stub (attn, BENCH ONLY): "all" = no global decode attention; "proj" = zero q / k / v and o-proj partial (bounds
-    the _qkv / o-proj ends, attn's global_proj work)."""
-    if cp_stub == "all":
-        return a_out
-    if cp_stub == "proj":
-        n_ = rows.shape[0]
-        q = torch.zeros(n_, tq, D, device=x.device)
-        k = v = torch.zeros(n_, 1, D, device=x.device)
-    else:
-        q, k, v = _qkv(x, rows, w_norm, wqkv, q_norm, k_norm, tq, D, eps, mm)
+    select the parts (stripes.StripeMap); a part attends only its rows with keys (`ridx`)."""
+    q, k, v = _qkv(x, rows, w_norm, wqkv, q_norm, k_norm, tq, D, eps, mm)
     spl = "spl" in ix
-    if QKV1 and not spl and sc is not None:  # FP8 pools (attn, j364): one fp32 all-gather of [q | k | v], consumed at
-        #   once (q -> mm, k / v quantized per token + written), no later read of an earlier collective's output
+    if not spl and sc is not None:  # FP8 pools: one fp32 all-gather of [q | k | v], consumed at once
         from .kvquant import quantize
         n_ = q.shape[0]
         qf = (q * scale).float().reshape(n_, -1)
@@ -697,7 +614,7 @@ def cp_decode_body(x, rows, orows, w_norm, wqkv, q_norm, k_norm, wo_T, Kp, Vp, a
         _put8(Vp, ix["wslot"], v8)
         sc[0].index_copy_(0, ix["wslot"], ks.reshape(-1))
         sc[1].index_copy_(0, ix["wslot"], vs.reshape(-1))
-    elif QKV1 and not spl and sc is None:  # one all-gather of [q | k | v] instead of three (decode at R 1: latency-bound)
+    elif not spl:  # BF16 pools: one all-gather of [q | k | v]
         n_ = q.shape[0]
         qf = (q * scale).to(Kp.dtype).reshape(n_, -1)
         kf, vf = k.to(Kp.dtype).reshape(n_, -1), v.to(Kp.dtype).reshape(n_, -1)
@@ -706,37 +623,21 @@ def cp_decode_body(x, rows, orows, w_norm, wqkv, q_norm, k_norm, wo_T, Kp, Vp, a
         qa, qa8 = g_[:, :a_].reshape(-1, *q.shape[1:]), None
         Kp.index_copy_(0, ix["wslot"], g_[:, a_:b_].reshape(-1, *k.shape[1:]))
         Vp.index_copy_(0, ix["wslot"], g_[:, b_:].reshape(-1, *v.shape[1:]))
-    elif QKV1 and spl:  # attn: split steps too (2 collectives for q / k / v instead of 4)
+    else:  # split steps: 2 collectives for q / k / v
         qa, qa8 = _qkv1_split(q, k, v, scale, Kp, Vp, ix["wslot"], sc, mm, ag, ix["hsel"])
-    else:
-        qa, qa8 = _gather_q(q, scale, Kp.dtype if sc is None else mm, spl, ix.get("hsel"), ag)
-        _write_kv(k, v, Kp, Vp, ix["wslot"], ag, sc)
     Bt = qa.shape[0]
     srcs = []
-    dep = (lambda P: _dep_part(P, Kp, Vp, ix["wslot"])) if kv_dep_ else (lambda P: P)
-    if QKV1 and spl:  # attn: rep + spl partials in one all-to-all, one pair all-gather over all of it (_exchange_split)
+    if spl:
         parts = []
         for name, qq in (("rep", qa), ("spl", qa8)):
             if name in ix:
-                P_ = dep(ix[name])
-                parts.append(_part_partial(qq, Kp, Vp, P_, impl, sc, Bt))
+                parts.append(_part_partial(qq, Kp, Vp, ix[name], impl, sc, Bt))
         srcs = _exchange_split(parts, cp, B, a2a, ag, ix["hsel"])
     elif "rep" in ix:
-        P_ = dep(ix["rep"])
-        o, m, l = _part_partial(qa, Kp, Vp, P_, impl, sc, Bt)
+        o, m, l = _part_partial(qa, Kp, Vp, ix["rep"], impl, sc, Bt)
         srcs.append(_exchange(o, m, l, cp, B, a2a))
-    if spl and not QKV1:
-        P_ = dep(ix["spl"])
-        o, m, l = _part_partial(qa8, Kp, Vp, P_, impl, sc, Bt)
-        srcs.append(_pair_mine(_exchange(o, m, l, cp, B, a2a), ag, ix["hsel"]))
     att = _merge(srcs)
-    if cp_stub == "proj":
-        part = torch.zeros(B, wo_T.shape[1], device=x.device) + att.reshape(B, -1)[:, :1] * 0  # keeps att's chain live
-    else:
-        part = (att.reshape(B, tq * D).to(mm) @ wo_T).float()
-    if place is not None:  # gather-based placement (neuron_ops.place_rows; j291)
-        from .neuron_ops import place_rows
-        return place_rows(a_out, ar(part, "attn_tp"), place)
+    part = (att.reshape(B, tq * D).to(mm) @ wo_T).float()
     a_out.index_copy_(0, orows, ar(part, "attn_tp"))
     return a_out
 
@@ -760,25 +661,7 @@ def cp_pre_chunk_body(qa, gi, hs, Kp, Vp, pages, bmax, O, M, L, sc=None, *, impl
     return lse_combine(torch.stack([O, o]), torch.stack([M, m]), torch.stack([L, l]), 0)
 
 
-def cp_pre_chunks_body(qa, hs, Kp, Vp, pages, bmax, sc=None, *, impl: str):
-    """attn (option cp_prefill_flat; an SP step): ALL groups' queries over this rank's local keys, one flat-kernel call
-    per key chunk (pages [NC, C]; bmax [NC, cp*Tq] = each row's valid keys in chunk c), the chunks looped in this one
-    region and LSE-combined in-region (no collectives) -> (O [cp*Tq, h, D], M, L [cp*Tq, h]): the groups' partials in
-    gathered-row order (what cp_pre_out concatenates the per-group lists into). Replaces cp x NC cp_pre_chunk regions
-    (1 call + launch floor each) by one region of NC calls on cp*Tq rows."""
-    cp, Tq = qa.shape[0], qa.shape[1]
-    q = qa.index_select(2, hs).reshape(cp * Tq, hs.shape[0], qa.shape[3])
-    O = M = L = None
-    for c in range(pages.shape[0]):
-        o, m, l = chunk_partial(q, Kp, Vp, pages[c], bmax[c], impl, sc)
-        if O is None:
-            O, M, L = o, m, l
-        else:
-            O, M, L = lse_combine(torch.stack([O, o]), torch.stack([M, m]), torch.stack([L, l]), 0)
-    return O, M, L
-
-
-def cp_pre_out_body(R, S, orows, wo_T, a_out, hsel=None, place=None, *, Tq: int, tq: int, D: int, cp: int, mm, ar, a2a,
+def cp_pre_out_body(R, S, orows, wo_T, a_out, hsel=None, *, Tq: int, tq: int, D: int, cp: int, mm, ar, a2a,
                     ag=None):
     """Prefill, part 3 (region): the replicated part's partials R = (Os, Ms, Ls) and the split part's S (or None) of
     every group's queries -> all-to-all over global_cp (+ pair all-gather for S) -> LSE merge -> o-proj partial ->
@@ -791,21 +674,16 @@ def cp_pre_out_body(R, S, orows, wo_T, a_out, hsel=None, place=None, *, Tq: int,
                                          Tq, a2a), ag, hsel))
     att = _merge(srcs)
     part = (att.reshape(Tq, tq * D).to(mm) @ wo_T).float()
-    if place is not None:  # gather-based placement (neuron_ops.place_rows; j291: index_copy_ in multi-layer regions)
-        from .neuron_ops import place_rows
-        return place_rows(a_out, ar(part, "attn_tp"), place)
     a_out.index_copy_(0, orows, ar(part, "attn_tp"))
     return a_out
 
 
 def cp_prefill(x, rows, orows, w_norm, wqkv, q_norm, k_norm, wo_T, Kp, Vp, a_out, ix, *, Tq: int, tq: int, D: int,
-               cp: int, eps: float, scale: float, impl: str, mm, ar, ag, a2a, run=None, sp: int = 1, sc=None,
-               place=None):
+               cp: int, eps: float, scale: float, impl: str, mm, ar, ag, a2a, run=None, sp: int = 1, sc=None):
     """One global layer, the launch's prefill chunk of every group (Tq rows each, padded), as 2 + (chunks) regions.
     `run(name, fn, *args, **kw)` launches a region (NeuronOps._timed with the compiled bodies); None = eager calls."""
     run = run or (lambda name, fn, *a, **k: fn(*a, **k))
-    bodies = ix.get("bodies") or dict(qkv=cp_pre_qkv_body, chunk=cp_pre_chunk_body, out=cp_pre_out_body,
-                                      chunks=cp_pre_chunks_body)
+    bodies = ix.get("bodies") or dict(qkv=cp_pre_qkv_body, chunk=cp_pre_chunk_body, out=cp_pre_out_body)
     spl, hsel = bool(ix.get("spl")), ix.get("hsel")
     qa = run("cp_pre_qkv", bodies["qkv"], x, rows, w_norm, wqkv, q_norm, k_norm, Kp, Vp, ix["wslot"], hsel, Tq=Tq,
              tq=tq, D=D, cp=cp, eps=eps, scale=scale, mm=mm, ag=ag, spl=spl, sc=sc)
@@ -818,16 +696,8 @@ def cp_prefill(x, rows, orows, w_norm, wqkv, q_norm, k_norm, wo_T, Kp, Vp, a_out
     st = {"rep": init(tq) if ix.get("rep") else None, "spl": init(2 * tq) if spl else None}
     hs = {"rep": hsel if spl else ix["hs_own"], "spl": ix.get("hs_all")}
     pack = lambda v: None if v is None else ([x_[0] for x_ in v], [x_[1] for x_ in v], [x_[2] for x_ in v])  # noqa
-    if ix.get("spc"):  # attn (option cp_prefill_flat, SP step): one region of per-chunk calls over all groups' rows
-        done = {}
-        for name, pg, bm in ix["spc"]:
-            O_, M_, L_ = run("cp_pre_chunks", bodies["chunks"], qa, hs[name], Kp, Vp, pg, bm, sc, impl=impl)
-            done[name] = ([O_], [M_], [L_])  # (cp_pre_out concatenates the per-group lists: here one block)
-        R_, S_ = (done.get(n_) or pack(st[n_]) for n_ in ("rep", "spl"))  # (a part without keys: empty partials)
-        return run("cp_pre_out", bodies["out"], R_, S_, orows, wo_T, a_out, hsel, place, Tq=Tq, tq=tq, D=D, cp=cp,
-                   mm=mm, ar=ar, a2a=a2a, ag=ag)
     for name, g, pg, bm, gi in ix["chunks"]:
         st[name][g] = list(run("cp_pre_chunk", bodies["chunk"], qa, gi, hs[name], Kp, Vp, pg, bm, *st[name][g], sc,
                                impl=impl))
-    return run("cp_pre_out", bodies["out"], pack(st["rep"]), pack(st["spl"]), orows, wo_T, a_out, hsel, place, Tq=Tq,
+    return run("cp_pre_out", bodies["out"], pack(st["rep"]), pack(st["spl"]), orows, wo_T, a_out, hsel, Tq=Tq,
                tq=tq, D=D, cp=cp, mm=mm, ar=ar, a2a=a2a, ag=ag)

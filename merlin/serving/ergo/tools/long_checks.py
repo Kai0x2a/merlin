@@ -48,7 +48,7 @@ def main() -> int:
     ap.add_argument("--out", default=os.environ.get("VIBESYS_ARTIFACTS_DIR", "logs/long"))
     ap.add_argument("--task", default="ergo-agentx-uc-c32")
     ap.add_argument("--profile", default="C32")
-    ap.add_argument("--configs", default='[{}, {"block": 16}, {"block": 1, "moe_impl": "nki_decode"}]')
+    ap.add_argument("--configs", default='[{}, {"block": 16}, {"block": 1, "moe_decode": "nki"}]')
     ap.add_argument("--config-case", default="m64k_t1")
     ap.add_argument("--answers-config", default="{}")
     ap.add_argument("--cases", default="v400k_t1,v400k_t2,v900k_needle,v900k_passkey")

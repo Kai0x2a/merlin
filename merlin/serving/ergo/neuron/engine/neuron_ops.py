@@ -33,13 +33,9 @@ import torch
 from .batch import PAGE_TOKENS as PAGE, WINDOW, StepBatch
 
 ROW_BUCKETS = (8, 64, 256, 1024, 2048, 4096)
-DECODE_ROWS = tuple(int(x) for x in os.environ.get("ERGO_DECODE_ROWS", "1,8,64,256,1024").split(","))  # (env: j309, C1
-#   at bucket 8 was 60.1 vs 65.2 ms at bucket 1)
+DECODE_ROWS = tuple(int(x) for x in os.environ.get("ERGO_DECODE_ROWS", "1,8,64,256,1024").split(","))
 _ar = os.environ.get("ERGO_DECODE_ATTN_ROWS", "")
-DECODE_ATTN_ROWS = tuple(int(x) for x in _ar.split(",")) if _ar else None  # decode ATTENTION launch row buckets per
-#   group (None = DECODE_ROWS). j317: before 5f79fd2 C1 ran the MoE at 1 row (T = dp) but attention launches at 8 rows
-#   (50.7 ms); 1-row attention launches carry a fixed cost (attn j316), 8-row MoE more routes: C1 best = MoE rows
-#   (DECODE_ROWS) 1 + attention rows 8
+DECODE_ATTN_ROWS = tuple(int(x) for x in _ar.split(",")) if _ar else None
 
 
 def attn_rows():
@@ -102,32 +98,16 @@ def _rope(x, cos, sin):  # x [..., T, h, D] interleaved pairs; cos/sin [..., T, 
 
 
 # ------------------------------------------------------------------------------------------------ region bodies
-def place_rows(a_out, y, place):
-    """a_out with rows r <- y[inv[r]] where keep[r] (place = (inv [R+1] long, keep [R+1, 1] bool), host-built from
-    the launch's out_rows): the same result as a_out.index_copy_(0, out_rows, y) for the launch's real rows, built
-    from a gather + select instead of a scatter (engine2, j291: inside multi-layer regions on device, chained
-    index_copy_ into a_out kept only the first row correct)."""
-    inv, keep = place
-    yz = torch.cat([y, y.new_zeros(1, y.shape[1])])
-    return torch.where(keep, yz.index_select(0, inv), a_out)
-
-
 def attn_body(x, rows, out_rows, cos, sin, qpos, slots_w, slots_r, kpos, w_norm, wqkv, q_norm, k_norm, wo_T, Kp, Vp,
               a_out, *, B: int, Tq: int, tq: int, kvh: int, D: int, eps: float, local: bool, scale: float, ar,
-              ag=None, local_impl: str = "torch", place=None, dbg=None, cur_kv=False,
-              kv_dep=False, fprep=None):
+              ag=None, local_impl: str = "torch", fprep=None):
     """x [R, H] f32; rows / out_rows / slots_w [B*Tq]; cos/sin [B*Tq, D]; qpos [B, Tq]; slots_r / kpos [B, S];
     Kp/Vp [slots, kvh, D] bf16 (mutated); a_out [R+1, H] f32 (mutated).
     Sequence-parallel prefill (one request's chunk split over the DP groups): slots_w is [dp*B*Tq], the write slots in
     this group's pool of every group's rows: K / V are all-gathered over attn_dp first, so every group's ring holds
     the whole chunk."""
-    if local and Tq == 1 and local_impl == "skip":  # attn, BENCH ONLY: no local decode layer (bounds its share)
-        return a_out
-    fused = local and str(local_impl).startswith("fused")  # attn: local layers' wqkv held as [H, (tq+2)*D]
-    if fused and Tq == 1 and local_impl in ("fused", "fusedn"):  # attn: the whole local decode attention in one
-        #   nkilib block (ops/attn_local.py; "fused_v": the dspark verify variant below; "fused_t": the torch path on
-        #   the transposed weights); fprep:
-        #                    its launch-level inputs (block_body builds them once); "fusedn": input RMSNorm in-kernel
+    fused = local and str(local_impl).startswith("fused")
+    if fused and Tq == 1 and local_impl in ("fused", "fusedn"):
         from merlin.serving.ergo.neuron.ops.attn_local import fused_local_decode
         xr = x.index_select(0, rows)
         kn = local_impl == "fusedn"
@@ -135,8 +115,7 @@ def attn_body(x, rows, out_rows, cos, sin, qpos, slots_w, slots_r, kpos, w_norm,
                                   slots_r, wo_T, Kp, Vp, tq, eps, scale, prep=fprep, gamma=w_norm if kn else None)
         a_out.index_copy_(0, out_rows, ar(part, "attn_tp"))
         return a_out
-    if fused and Tq == 1 and local_impl == "fused_v":  # attn: dspark verify launch (gathered K / V write of all S
-        #   tokens over attn_dp, then the nkilib block without its own cache write; ops/attn_local.fused_local_verify)
+    if fused and Tq == 1 and local_impl == "fused_v":
         from merlin.serving.ergo.neuron.ops.attn_local import fused_local_verify
         part = fused_local_verify(_rms(x.index_select(0, rows), w_norm, eps), wqkv, q_norm, k_norm, cos, sin, qpos,
                                   slots_w, slots_r, wo_T, Kp, Vp, tq, eps, scale, ag, prep=fprep)
@@ -157,118 +136,47 @@ def attn_body(x, rows, out_rows, cos, sin, qpos, slots_w, slots_r, kpos, w_norm,
     else:
         Kp.index_copy_(0, slots_w, k.to(Kp.dtype))
         Vp.index_copy_(0, slots_w, v.to(Vp.dtype))
-    if kv_dep:  # option attn_kv_dep: the pool reads data-depend on this step's pool writes (cp_attn.kv_dep)
-        from .cp_attn import kv_dep as kv_dep_
-        slots_r = kv_dep_(slots_r, Kp, Vp, slots_w)
-    cur_kv = cur_kv and Tq == 1 and slots_w.shape[0] == k.shape[0]  # (decode only)
-    if local and Tq == 1 and local_impl == "nki" and not cur_kv:  # attn: NKI window attention core (ops/attn_local.py)
+    if local and Tq == 1 and local_impl == "nki":
         from merlin.serving.ergo.neuron.ops.attn_local import local_decode_attn
         o = local_decode_attn(q, Kp, Vp, slots_r, kpos, qpos, scale).reshape(B * Tq, tq * D)
         part = (o.to(MM) @ wo_T).float()
-        if place is not None:
-            return place_rows(a_out, ar(part, "attn_tp"), place)
         a_out.index_copy_(0, out_rows, ar(part, "attn_tp"))
         return a_out
     S = slots_r.shape[1]
     K = Kp.index_select(0, slots_r.reshape(-1)).view(B, S, kvh, D).float()
     V = Vp.index_select(0, slots_r.reshape(-1)).view(B, S, kvh, D).float()
-    if dbg is not None:  # debug: the tensors of the attention core, per launch row (decode_bench xprobe)
-        kw_ = Kp.index_select(0, slots_w).float().reshape(slots_w.shape[0], -1)  # this step's K rows read back
-        dbgx = dict(h=h.float(), qkv=qkv, q=q.reshape(q.shape[0], -1), k=k.reshape(k.shape[0], -1), kw=kw_,
-                    sw=slots_w.float()[:, None], sr=slots_r.float(), kp=kpos.float(), qp=qpos.float())  # (indices as
-        #           the region sees them, per launch row: write slot, read slots, key / query positions)
     g = tq // kvh
     qb = q.view(B, Tq, kvh, g, D)
     s = torch.einsum("btkgd,bskd->bkgts", qb, K) * scale  # [B, kvh, g, Tq, S]
     m = kpos[:, None, :] <= qpos[:, :, None]  # [B, Tq, S]
     if local:
         m = m & (kpos[:, None, :] > qpos[:, :, None] - WINDOW)
-    if cur_kv:  # debug option attn_cur_kv (multi-row block bug): this step's token attends its own k / v as computed,
-        #         not as read back from the pool it was just written to (the pool supplies only earlier positions)
-        m = m & (kpos[:, None, :] < qpos[:, :, None])
-        s = s.masked_fill(~m[:, None, None], float("-inf"))
-        kc, vc = k.view(B, kvh, D), v.view(B, kvh, D)
-        sc_ = torch.einsum("btkgd,bkd->bkgt", qb, kc)[..., None] * scale  # [B, kvh, g, 1, 1]
-        p = torch.softmax(torch.cat([s, sc_], dim=-1), dim=-1)
-        o = (torch.einsum("bkgts,bskd->btkgd", p[..., :S], V)
-             + torch.einsum("bkgt,bkd->btkgd", p[..., S], vc)).reshape(B * Tq, tq * D)
-    else:
-        s = s.masked_fill(~m[:, None, None], float("-inf"))
-        p = torch.softmax(s, dim=-1)
-        o = torch.einsum("bkgts,bskd->btkgd", p, V).reshape(B * Tq, tq * D)
+    s = s.masked_fill(~m[:, None, None], float("-inf"))
+    p = torch.softmax(s, dim=-1)
+    o = torch.einsum("bkgts,bskd->btkgd", p, V).reshape(B * Tq, tq * D)
     part = (o.to(MM) @ wo_T).float()
-    y = ar(part, "attn_tp")
-    if dbg is not None:  # debug (decode_bench xprobe): the o-proj partial before / after the attn_tp all-reduce
-        dbgx.update(o=o, part=part, y=y)
-        dbg.append(dbgx)
-    if place is not None:
-        return place_rows(a_out, y, place)
-    a_out.index_copy_(0, out_rows, y)
+    a_out.index_copy_(0, out_rows, ar(part, "attn_tp"))
     return a_out
 
 
-def attn_body_dbg(*a, **k):
-    """attn_body that also returns its o-proj partial and its all-reduce (per-layer debug region)."""
-    d = []
-    out = attn_body(*a, dbg=d, **k)
-    return (out, d[0]) if d else (out, None)
-
-
-def _ar_mode(ar, ag, mode: str):
-    """The attention o-proj all-reduce for block regions (debug A/B): "ar" as is; "ag_sum" = all-gather over the
-    group + local sum (another collective op); "dep" = all-reduce, then a full reduction of the result folded back
-    (forces the whole result before any consumer)."""
-    if mode == "ag_sum":
-        def f(t, name):
-            n = t.shape[0]
-            return ag(t.contiguous(), name).view(-1, n, *t.shape[1:]).sum(0)
-        return f
-    if mode == "dep":
-        def f(t, name):
-            y = ar(t, name)
-            return y + 0.0 * torch.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0).sum()
-        return f
-    return ar
-
-
-def _ar_first_rows(ar, k: int):
-    """attn (option attn_ar_rows): the attention o-proj all-reduce of a launch of n > k rows reduces only rows [0, k)
-    (the decode launch's real rows come first; block_body reads a_out[:R] only) and returns zeros for the rest."""
-    def f(t, name):
-        if t.shape[0] <= k:
-            return ar(t, name)
-        return torch.cat([ar(t[:k].contiguous(), name), torch.zeros_like(t[k:])])
-    return f
-
-
-def ffn_dense_body(x, a, n, up, down_T, *, eps, gath, red, cy=None):
+def ffn_dense_body(x, a, n, up, down_T, *, eps, gath, red):
     """Dense layer 0, TP over the intermediate on every rank of the world: rows gathered over the DP groups (`gath`,
-    identity at attn_dp 1), partial sums reduced back to the own group's rows (`red`). cy: _Carry (debug)."""
+    identity at attn_dp 1), partial sums reduced back to the own group's rows (`red`)."""
     x = _gate(_rms(a, n["post_attention_norm"], eps), x, n["post_attention_residual"])
-    if cy is not None:
-        cy.x = x
     h = gath(_rms(x, n["ffn_norm"], eps).to(MM))
     y = (torch.relu((h @ up.T).float()).square().to(MM) @ down_T).float()
     f = red(y)
-    if cy is not None:
-        x = cy.x
     return _gate(_rms(f, n["post_ffn_norm"], eps), x, n["post_ffn_residual"])
 
 
 def ffn_moe_body(x, a, n, gate, ups, ups_s, downs, downs_s, enorm, sh_up_T, sh_down, e0, rmask, *, eps, top_k,
-                 scaling, gath, red, cy=None):
+                 scaling, gath, red):
     """MoE layer, EP over the world (all-gather dispatch): every rank routes the rows of all DP groups (`gath`),
     computes its local experts densely with routing-weight masks and its shared-expert TP slice, and one reduction
-    (`red`) of [routed | shared] partials returns the own group's rows. cy: _Carry (debug)."""
+    (`red`) of [routed | shared] partials returns the own group's rows."""
     x = _gate(_rms(a, n["post_attention_norm"], eps), x, n["post_attention_residual"])
-    if cy is not None:  # (carry: the row mask rides in the same gather as the rows - no later read of hf after
-        #                   another collective; j381: with carry, rows > 0 at block 16 drifted from layer 2 at R 8)
-        cy.x = x
-        hr = gath(torch.cat([_rms(x, n["ffn_norm"], eps), rmask.float().reshape(-1, 1)], dim=1))
-        hf, rmask = hr[:, :-1], hr[:, -1:]
-    else:
-        hf = gath(_rms(x, n["ffn_norm"], eps))
-        rmask = gath(rmask)
+    hf = gath(_rms(x, n["ffn_norm"], eps))
+    rmask = gath(rmask)
     h = hf.to(MM)
     logits = h.float() @ gate.float()
     sc = torch.sigmoid(logits)
@@ -286,8 +194,6 @@ def ffn_moe_body(x, a, n, gate, ups, ups_s, downs, downs_s, enorm, sh_up_T, sh_d
     both = red(torch.cat([routed, sh], dim=-1))
     Hd = routed.shape[1]
     f = both[:, :Hd] + _rms(both[:, Hd:], n["shared_norm"], eps)
-    if cy is not None:
-        x = cy.x
     return _gate(_rms(f, n["post_ffn_norm"], eps), x, n["post_ffn_residual"])
 
 
@@ -331,168 +237,29 @@ def ring_sync(ops, op, body=None):
     (body or lsync_body)(src_rows.to(ops.dev), torch.stack([dst, pick]).to(ops.dev), pools, ag=ops.coll.ag)
 
 
-KV_BATCH_OPS = os.environ.get("ERGO_KV_BATCH_OPS", "0") == "1"  # host KV tier: batched spill / fill (run_ops)
-KV_BATCH_PAGES = (4, 16, 64, 256)  # page-count buckets of one batched spill / fill (padded with the scratch page),
-#   clamped to the pool's pages and to KV_BATCH_BYTES of staged copy (every layer and part of the pool kind) per batch;
-#   a longer run is cut at the largest. j481 (FP8 C32, 3900 pages): 64 / 512-page buckets held +0.64 GiB of tensors
-#   after the warm-up (the staging outputs) and a runtime pack at step 413 failed to allocate (nrt status=4)
-KV_BATCH_BYTES = int(float(os.environ.get("ERGO_KV_BATCH_MB", "32")) * 2**20)
-
-
-def kv_pack_body(parts, rows):
-    """Batched spill: rows [n] of every layer's pool parts -> per part index, [L, n, ...] (one host copy each)."""
-    return tuple(torch.stack([t.index_select(0, rows) for t in ts]) for ts in parts)
-
-
-def kv_unpack_body(parts, rows, staged):
-    """Batched fill: staged[j] [L, n, ...] written at rows [n] of every layer's part j (in place). FP8 pools
-    (float8_e4m3fn, attn's KV8_STORE "f8"): index_copy_ as they are on device (j393: byte-exact); on CPU through uint8
-    views (torch has no CPU fp8 index_copy_; on device an fp8 -> uint8 view is a value convert, so never there)."""
-    for ts, st in zip(parts, staged):
-        for li, t in enumerate(ts):
-            if t.dtype == torch.float8_e4m3fn and t.device.type == "cpu":
-                t.view(torch.uint8).index_copy_(0, rows, st[li].view(torch.uint8))
-            else:
-                t.index_copy_(0, rows, st[li])
-    return rows
-
-
-class _Carry:
-    """Debug option carry (multi-row block bug, after dspark's j346: a collective's output read LATE in a region came
-    back zeroed; feeding it into the next collective's payload fixed it): the layer's hidden rows x ride inside the
-    payload of every collective issued in the region (ar / ag / a2a / gath / red), so x is never read after another
-    collective; the bodies read x back from here. ag / a2a carry exactly (bit-cast to the payload dtype); attn_tp
-    all-reduces carry x / G (x is the same on the group's ranks: exact up to fp32 summation order); the world
-    reduction (red) carries the gathered x of all groups / W. `slot` [1] long = this rank's index in attn_dp /
-    global_cp (an index INPUT: rank-uniform graphs)."""
-
-    def __init__(self, coll, slot):
-        self.c, self.slot, self.x = coll, slot, None
-
-    def _size(self, name):
-        import torch.distributed as dist
-        g = self.c.groups[name]
-        return 1 if g is None else dist.get_world_size(g)
-
-    @staticmethod
-    def _bits(x, dtype):
-        return x.contiguous().view(dtype) if x.dtype != dtype else x
-
-    def ar(self, t, name):
-        X = self.x
-        if X is None or self._size(name) == 1:
-            return self.c.ar(t, name)
-        assert name == "attn_tp" and t.dtype == torch.float32, (name, t.dtype)
-        G = self._size(name)
-        o = self.c.ar(torch.cat([t.reshape(1, -1), (X / G).reshape(1, -1)], dim=1), name)[0]  # (2-D payloads: the
-        #   compiler rejects 1-D collective operands, j365 "free_dims should have >= 1 indices")
-        self.x = o[t.numel():].reshape(X.shape)
-        return o[:t.numel()].reshape(t.shape)
-
-    def ag(self, t, name):
-        X = self.x
-        G = self._size(name)
-        if X is None or G == 1:
-            return self.c.ag(t, name)
-        # (payload in x's dtype: t upcast and cast back - exact for bf16; j373: bit-casting x into a bf16 payload
-        #  failed to compile, "free_dims should have >= 1 indices")
-        o = self.c.ag(torch.cat([t.to(X.dtype).reshape(1, -1), X.reshape(1, -1)], dim=1), name).reshape(G, -1)
-        n = t.numel()
-        mine = o.index_select(0, self.slot)[0] if name != "attn_tp" else o[0]  # (attn_tp: x is the same on all)
-        self.x = mine[n:].reshape(X.shape)
-        return o[:, :n].to(t.dtype).reshape((G * t.shape[0],) + tuple(t.shape[1:]))
-
-    def a2a(self, t, name):
-        X = self.x
-        G = self._size(name)
-        if X is None or G == 1:
-            return self.c.a2a(t, name)
-        m = t.shape[0] // G
-        xb = X.reshape(1, -1).expand(G, -1)
-        blk = torch.cat([t.to(X.dtype).reshape(G, -1), xb], dim=1).contiguous()
-        o = self.c.a2a(blk, name).reshape(G, -1)
-        n = blk.shape[1] - xb.shape[1]
-        mine = o.index_select(0, self.slot)[0]  # (block from this rank to itself)
-        self.x = mine[n:].reshape(X.shape)
-        return o[:, :n].to(t.dtype).reshape((G * m,) + tuple(t.shape[1:]))
-
-    def gath(self, t):
-        return t if self.c.dp == 1 else self.ag(t, "attn_dp")
-
-    def red(self, t):
-        X = self.x
-        if X is None:
-            return self.c.red(t)
-        self.x = None
-        Xa = self.c.gath(X)  # every group's x (exact; consumed by this gather), then carried by the reduction
-        W = self.c.world
-        tc = t.shape[1]
-        p = torch.cat([t, Xa.to(t.dtype) / W], dim=1)
-        o = self.c.red(p)  # (plain: no carry inside the reduction itself)
-        self.x = o[:, tc:].to(X.dtype)
-        return o[:, :tc]
-
-
 def block_body(x, a_out, ws, pools, idx, rmask, e0, emb_args=None, head_args=None, *, specs, lns, tq, kvh, D, eps,
                scale, top_k, scaling, ar, gath, red, ag=None, cp=1, cp_impl="torch", a2a=None, moe_fn=None,
-               moe_kw=(), pk=None, local_impl="torch", rmask_all=None, trace=False, fresh_a=False, ar_mode="ar",
-               cur_kv=False, skip_attn0=False, kv_dep=False, one=None, cp_stub="", feed_world=0, caps=None,
-               spec_local=False, verify_local="", carry=None, kprev=None, kstk=(), kahead=0, spec_feed=0,
-               ar_rows=False):
-    """Several layers in ONE region (launch floors are per region, extra collectives inside a region are cheap):
-    for each layer, every attention launch of the step (static list `lns` of (B, Tq)) then its FFN / MoE. `specs`:
-    per layer (attention kind, is_moe); identical blocks (the period-4 local/local/local/global pattern) reuse one
-    compiled graph. `pk`: the step's inputs come packed (idx = the per-dtype buffers; hostpack.py).
-    dspark (docs/perf/dspark.md): `caps` (in-block layer indices) also returns the stacked rows after those layers;
-    `spec_local` runs the local layers' verify path (a verify block's gathered K/V write; "fused_v" with the fused
-    option's transposed local wqkv). Pipelined dspark verify (an ahead verify step): `kprev` = the previous step's
-    drafter output [drafts kahead | k | g] (another region's output, never this one's): the launches in `kstk` carry
-    k-stacked indices and variant k is selected once here for every consumer; `spec_feed` (= kahead, first block)
-    embeds the pieces' ids from it (spec_feed_ids). ar_rows (attn, option attn_ar_rows): an attention launch with
-    more rows than the region's R (C1: 8-row attention launches, R = 1 row per group) all-reduces only its first R
-    rows - the only ones that reach a_out[:R] - and passes zeros for the rest."""
-    if spec_local:  # verify_local (bench A/B): "fused_t" / "fused_v" override the fused option's verify path
-        local_impl = (verify_local or "fused_v") if str(local_impl).startswith("fused") else \
-            ("torch" if local_impl == "skip" else local_impl)
-    if COLL_PAD[0]:
-        COLL_PAD[1] = 0
-    if pk is not None:
-        from .hostpack import unpack
-        t = unpack(idx, pk)
-        idx, rmask, rmask_all = t["idx"], t["rmask"], t["rmask_all"]  # (rmask_all: == gath(rmask), for the MoE)
-        if emb_args is not None:
-            emb_args = (t["emb"],) + tuple(emb_args[1:])
-        if head_args is not None:
-            head_args = (t["head"],) + tuple(head_args[1:])
-    if kprev is not None and kstk:  # dspark ahead verify: variant k of the k-stacked launches (one select, here)
+               moe_kw=(), local_impl="torch", rmask_all=None, feed_world=0, caps=None, spec_local=False,
+               kprev=None, kstk=(), kahead=0, spec_feed=0):
+    """Several layers in ONE region: for each layer, every attention launch of the step (`lns` of (B, Tq)) then its
+    FFN / MoE. Identical blocks reuse one compiled graph. Supports DSPARK target-layer captures (`caps`), gathered
+    verify-block local KV writes (`spec_local`), and pipelined ahead-verify (`kprev`, `kstk`, `kahead`, `spec_feed`)."""
+    if spec_local:
+        local_impl = "fused_v" if str(local_impl).startswith("fused") else local_impl
+    if kprev is not None and kstk:  # dspark ahead verify: variant k of the k-stacked launches
         kdev = kprev[kahead:kahead + 1]
         idx = [_ksel(ix, kdev) if j in kstk else ix for j, ix in enumerate(idx)]
-    if emb_args is not None and len(emb_args) > 3 and spec_feed:  # dspark ahead verify: ids from the drafter output
+    if emb_args is not None and len(emb_args) > 3 and spec_feed:
         x = embed_body(spec_feed_ids(emb_args[3], emb_args[0], N=spec_feed), emb_args[1], emb_args[2], gath=gath,
                        red=red)
-    elif emb_args is not None and len(emb_args) > 3:  # step pipelining: ids from the previous step's head on device
+    elif emb_args is not None and len(emb_args) > 3:
         x = embed_body(feed_ids(emb_args[3], emb_args[0], world=feed_world), emb_args[1], emb_args[2], gath=gath,
                        red=red)
-    elif emb_args is not None:  # the first block also embeds (no region of its own: its world collectives ride here)
+    elif emb_args is not None:
         x = embed_body(*emb_args, gath=gath, red=red)
-    mat = (lambda t: t * one) if one is not None else (lambda t: t)  # option coll_copy (j304: the next layer's read
-    #   of a collective's output goes wrong for rows > 0 while a clone right after it is exact): consumers read a
-    #   copy made by a multiply with a runtime 1.0 input (not foldable)
-    x = mat(x)
     R = x.shape[0]
-    capl = []  # dspark: rows after the layers in `caps`
-    tr_a, tr_x, tr_p = [], [], []  # (trace=True, debug: every layer's attention output rows / hidden rows / local
-    #                                o-proj partial + all-reduce)
-    ar_att = _ar_mode(ar, ag, ar_mode)
-    cy = None
-    if carry is not None:  # debug option carry (_Carry): every collective of the layers carries x
-        cy = _Carry(ar.__self__, carry)
-        ar_att, ag, a2a, gath_l, red_l = cy.ar, cy.ag, cy.a2a, cy.gath, cy.red
-    else:
-        gath_l, red_l = gath, red
-    if ar_rows:
-        ar_att = _ar_first_rows(ar_att, R)
-    fprep = {}  # attn (local_attn=fused): the fused block's launch-level inputs, built once per region, not per layer
+    capl = []
+    fprep = {}
     if local_impl in ("fused", "fusedn", "fused_v"):
         from merlin.serving.ergo.neuron.ops.attn_local import fused_local_prep
         for k_, ((_, Tq_), ix_) in enumerate(zip(lns, idx)):
@@ -502,35 +269,17 @@ def block_body(x, a_out, ws, pools, idx, rmask, e0, emb_args=None, head_args=Non
     for li, ((kind, moe), Ld, pl) in enumerate(zip(specs, ws, pools)):
         Kp, Vp = pl[0], pl[1]
         sc = tuple(pl[2:4]) if len(pl) > 2 else None  # FP8 global KV scales (Ks, Vs)
-        if fresh_a:  # each layer's attention writes a fresh in-graph buffer, not the region's mutated input a_out
-            #           (j287: with R > 1, rows > 0 go wrong from the 2nd layer of a block; chained scatters into
-            #           one mutated region input are the suspect)
-            a_out = torch.zeros_like(a_out)
-        if cy is not None:
-            cy.x = x
         for k_, ((B, Tq), ix) in enumerate(zip(lns, idx)):
-            if li == 0 and skip_attn0:  # option attn0_split: the first layer's attention already ran in its own
-                break  #                  region and left its rows in a_out (NeuronOps.block)
-            if kind == "global" and cp > 1:  # context parallel over the DP groups (cp_attn, engine2)
-                a_out = _cp_attn(x, ix, Ld, Kp, Vp, a_out, B, Tq, tq, D, cp, eps, scale, cp_impl, ar_att, ag, a2a, sc,
-                                 place=ix.get("place"), kv_dep=kv_dep, cp_stub=cp_stub)
+            if kind == "global" and cp > 1:
+                a_out = _cp_attn(x, ix, Ld, Kp, Vp, a_out, B, Tq, tq, D, cp, eps, scale, cp_impl, ar, ag, a2a, sc)
                 continue
             rows, orows, cos, sin, qpos, sw, sr, kp = ix[kind]
             a_out = attn_body(x, rows, orows, cos, sin, qpos, sw, sr, kp, Ld["n"]["attention_norm"], Ld["wqkv"],
                               Ld["n"]["q_norm"], Ld["n"]["k_norm"], Ld["wo_T"], Kp, Vp, a_out, B=B, Tq=Tq, tq=tq,
-                              kvh=kvh, D=D, eps=eps, local=kind == "local", scale=scale, ar=ar_att, ag=ag,
-                              local_impl=local_impl, place=ix.get("place"), dbg=tr_p if trace else None,
-                              cur_kv=cur_kv, kv_dep=kv_dep, fprep=fprep.get(k_) if kind == "local" else None)
-        a = mat(a_out[:R])
-        if cy is not None:  # x as carried through the attention's collectives; the FFN / MoE carry it on
-            x = cy.x
-            if moe:
-                x = ffn_moe_body(x, a, Ld["n"], Ld["gate"], Ld["ups"], Ld["ups_s"], Ld["downs"], Ld["downs_s"],
-                                 Ld["enorm"], Ld["sh_up_T"], Ld["sh_down"], e0, rmask, eps=eps, top_k=top_k,
-                                 scaling=scaling, gath=gath_l, red=red_l, cy=cy)
-            else:
-                x = ffn_dense_body(x, a, Ld["n"], Ld["up"], Ld["down_T"], eps=eps, gath=gath_l, red=red_l, cy=cy)
-        elif moe and moe_fn is not None:  # expert-TP MoE (moe agent: moe_etp.block_moe)
+                              kvh=kvh, D=D, eps=eps, local=kind == "local", scale=scale, ar=ar, ag=ag,
+                              local_impl=local_impl, fprep=fprep.get(k_) if kind == "local" else None)
+        a = a_out[:R]
+        if moe and moe_fn is not None:
             x = moe_fn(x, a, Ld, rmask, e0, eps=eps, top_k=top_k, scaling=scaling, ar=ar, gath=gath, red=red,
                        rm_all=rmask_all, **dict(moe_kw))
         elif moe:
@@ -539,27 +288,17 @@ def block_body(x, a_out, ws, pools, idx, rmask, e0, emb_args=None, head_args=Non
                              scaling=scaling, gath=gath, red=red)
         else:
             x = ffn_dense_body(x, a, Ld["n"], Ld["up"], Ld["down_T"], eps=eps, gath=gath, red=red)
-        x = mat(x)
         if caps is not None and li in caps:
             capl.append(x)
-        if trace:
-            tr_a.append(a.clone())
-            tr_x.append(x.clone())
-    if cy is not None:
-        cy.x = None
     pair = head_body(x, *head_args, eps=eps, gath=gath, ag=ag) if head_args is not None else None
-    if trace:
-        return x, pair, torch.stack(tr_a), torch.stack(tr_x), \
-            {k_: torch.stack([d_[k_] for d_ in tr_p]) for k_ in (tr_p[0] if tr_p else {})}
     if caps is not None:
         return ((x, pair) if head_args is not None else (x,)) + (torch.stack(capl),)
-    if head_args is not None:  # the last block also runs the LM head
+    if head_args is not None:
         return x, pair
     return x
 
 
-def _cp_attn(x, ix, Ld, Kp, Vp, a_out, B, Tq, tq, D, cp, eps, scale, impl, ar, ag, a2a, sc=None, place=None,
-             kv_dep=False, cp_stub=""):
+def _cp_attn(x, ix, Ld, Kp, Vp, a_out, B, Tq, tq, D, cp, eps, scale, impl, ar, ag, a2a, sc=None):
     from . import cp_attn as CPA
     rows, orows = ix["local"][0], ix["local"][1]
     args = (x, rows, orows, Ld["n"]["attention_norm"], Ld["wqkv"], Ld["n"]["q_norm"], Ld["n"]["k_norm"], Ld["wo_T"],
@@ -567,18 +306,18 @@ def _cp_attn(x, ix, Ld, Kp, Vp, a_out, B, Tq, tq, D, cp, eps, scale, impl, ar, a
     sp = 2 if "hsel" in ix["cp"] else 1  # KV split across the TP pair (cp_attn._pair_heads)
     kw = dict(tq=tq, D=D, cp=cp, eps=eps, scale=scale, impl=impl, mm=MM, ar=ar, ag=ag, a2a=a2a, sp=sp, sc=sc)
     if Tq == 1:
-        return CPA.cp_decode_body(*args, B=B, place=place, kv_dep_=kv_dep, cp_stub=cp_stub, **kw)
-    return CPA.cp_prefill(*args, Tq=Tq, place=place, **kw)
+        return CPA.cp_decode_body(*args, B=B, **kw)
+    return CPA.cp_prefill(*args, Tq=Tq, **kw)
 
 
-def cp_attn_body(x, a_out, Ld, Kp, Vp, ix, sc=None, *, B, Tq, tq, D, cp, eps, scale, impl, ar, ag, a2a, cp_stub=""):
+def cp_attn_body(x, a_out, Ld, Kp, Vp, ix, sc=None, *, B, Tq, tq, D, cp, eps, scale, impl, ar, ag, a2a):
     """One global layer's CP attention launch as its own region (per-layer path); sc = FP8 KV scales or None."""
-    return _cp_attn(x, ix, Ld, Kp, Vp, a_out, B, Tq, tq, D, cp, eps, scale, impl, ar, ag, a2a, sc, cp_stub=cp_stub)
+    return _cp_attn(x, ix, Ld, Kp, Vp, a_out, B, Tq, tq, D, cp, eps, scale, impl, ar, ag, a2a, sc)
 
 
 def _spread_pads(ids, rmask, n_experts: int):
     """Padded rows (weight 0) still occupy route slots in the kernels' tables: send them to distinct experts in turn
-    instead of all to the padding row's top-8 (j144: the EP decode table's 128-route capacity overflowed -> OOB)."""
+    instead of all to the padding row's top-8."""
     T, K = ids.shape
     spread = (torch.arange(T, device=ids.device).view(T, 1) * K + torch.arange(K, device=ids.device).view(1, K)) \
         % n_experts
@@ -587,11 +326,10 @@ def _spread_pads(ids, rmask, n_experts: int):
 
 def moe_pre_body(x, a, n, gate_b, bias_r, gate, rmask, *, kernel_router: bool, top_k: int, scaling: float,
                  gath=lambda t: t):
-    """nki MoE path, part 1: residual update after attention, ffn_norm, router (the NKI router kernel for <= 128 rows,
-    its torch twin above: the kernel takes T <= 128). Padded rows get routing weight 0."""
+    """MoE pre-step: residual update after attention, ffn_norm, and router."""
     from merlin.serving.ergo.neuron.ops import moe_device as MD
     x = _gate(_rms(a, n["post_attention_norm"], eps_g()), x, n["post_attention_residual"])
-    h = gath(_rms(x, n["ffn_norm"], eps_g()).to(MM))  # rows of every DP group (all-gather dispatch)
+    h = gath(_rms(x, n["ffn_norm"], eps_g()).to(MM))
     rmask = gath(rmask)
     if kernel_router:
         w8, ids = MD.route(h, {"gate_b": gate_b, "bias_r": bias_r})
@@ -601,51 +339,6 @@ def moe_pre_body(x, a, n, gate_b, bias_r, gate, rmask, *, kernel_router: bool, t
         w8 = sc.gather(1, ids.long())
         w8 = (w8 / (w8.sum(-1, keepdim=True) + 1e-20) * scaling).to(MM).float()
     return x, h, w8 * rmask, _spread_pads(ids, rmask, gate.shape[1])
-
-
-def moe_decode_region_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: int, scaling: float, gath, red):
-    """nki MoE path, decode (R <= 16 rows): the whole MoE layer in ONE region (launch floors are per region): residual
-    update, ffn_norm, torch router (the NKI router fails on repeated in-region calls, moe agent), device tables +
-    EP decode kernel (`moe_device.moe_decode_ep`, layouts per its weights), shared expert, one all-reduce of
-    [routed | shared] partials, post-ffn norm + residual gate."""
-    from merlin.serving.ergo.neuron.ops import moe_device as MD
-    x = _gate(_rms(a, n["post_attention_norm"], eps_g()), x, n["post_attention_residual"])
-    h = gath(_rms(x, n["ffn_norm"], eps_g()).to(MM))  # rows of every DP group (all-gather dispatch)
-    rmask = gath(rmask)
-    sc = torch.sigmoid(h.float() @ gate.float())
-    ids = torch.topk(sc + n["router_bias"], top_k, dim=-1).indices.to(torch.int32)
-    w8 = sc.gather(1, ids.long())
-    w8 = (w8 / (w8.sum(-1, keepdim=True) + 1e-20) * scaling).to(MM).float() * rmask
-    ids = _spread_pads(ids, rmask, gate.shape[1])
-    routed = MD.moe_decode_ep(h, w8, ids, L)
-    routed = (routed[0] if isinstance(routed, (tuple, list)) else routed)[:h.shape[0]].float()
-    sh = (torch.relu((h @ sh_up_T.T).float()).square().to(MM) @ sh_down).float()
-    both = red(torch.cat([routed, sh], dim=-1))
-    Hd = routed.shape[1]
-    f = both[:, :Hd] + _rms(both[:, Hd:], n["shared_norm"], eps_g())
-    return _gate(_rms(f, n["post_ffn_norm"], eps_g()), x, n["post_ffn_residual"])
-
-
-def moe_post_prefill_body(x, h, L, tb, a2, perm, sh_up_T, sh_down, n, *, world: int, C: int, a2a, ag, red,
-                          own_group: str):
-    """nki MoE path, prefill (option A): prefill kernel writes the all-to-all send buffer, equal-split all-to-all,
-    owner-side sum for the rank's own tokens (tokens of its own DP group, every attn_tp-th one), all-gather of the
-    owned blocks over `own_group` (the DP group's ranks; the world at attn_dp 1), token order restored by `perm`.
-    h = the rows of every DP group (gathered); the shared expert's partial goes through `red`."""
-    from merlin.serving.ergo.neuron.ops import moe_device as MD
-    H = h.shape[1]
-    xa = torch.cat([h, h.new_zeros(1, H)])
-    send = MD._kern("ep_prefill")[2](xa, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], tb["item_e"],
-                                     tb["item_src"], tb["n_items"], a2["slot_dst"], send_rows=world * C,
-                                     dn_qb=bool(L.get("lr")))  # whole experts: q-blocked down (moe agent)
-    recv = a2a(send[:world * C], "moe_ep")
-    if not torch.compiler.is_compiling() and hasattr(recv, "wait"):  # eager (CPU tests): the NKI HOP takes no
-        recv = recv.wait()                                           # AsyncCollectiveTensor
-    own = MD._kern("owner_sum")[2](recv, a2["gidx"], a2["w_own"])
-    routed = ag(own.float(), own_group).index_select(0, perm)
-    sh = (torch.relu((h @ sh_up_T.T).float()).square().to(MM) @ sh_down).float()
-    f = routed + _rms(red(sh), n["shared_norm"], eps_g())
-    return _gate(_rms(f, n["post_ffn_norm"], eps_g()), x, n["post_ffn_residual"])
 
 
 EPS = 1e-12
@@ -763,13 +456,8 @@ class NeuronOps:
         self.kv_fp8 = getattr(layout, "global_kv_dtype", "bf16") == "fp8"
         assert not self.kv_fp8 or self.cp > 1, "FP8 global KV needs the CP attention path (global_cp_over_dp)"
         self.profile = profile
-        self.options = {"attn_impl": "torch", "moe_impl": "torch", "block": 1, "block_prefill": 1}
-        if int(os.environ.get("ERGO_ATTN_AR_ROWS", "0") or 0):  # attn (option attn_ar_rows; env for tests / profiles)
-            self.options["attn_ar_rows"] = 1
-        if self.kv_fp8 and self.cp_impl != "torch":  # FP8 global KV on device: the prefill chunks dequantize in attn's
-            #   kernel (cp_flat_dq). j370: torch's float8_e4m3fn -> float of a region input / kernel output is wrong
-            #   on device (rel 2.5; bytes and attn's pages_dq / decode_gather are exact, j369 / j370) - the cause of
-            #   j364's FP8 cp_check 0/12
+        self.options = {"block": 1, "block_prefill": 1}
+        if self.kv_fp8 and self.cp_impl != "torch":  # FP8 global KV on device: prefill chunks dequantize in kernel
             self.options["cp_flat_dq"] = 1
             from . import cp_attn as _CPA
             _CPA.FLAT_DQ = True
@@ -819,26 +507,20 @@ class NeuronOps:
                       kind="global" if c.is_global(i) else "local")
             if c.is_moe(i):
                 Fs, dsh = c.shared_intermediate_size // layout.dense_tp, di
-                from .moe_kl import shared_group
-                if shared_group():  # shared expert sliced over the group's attn_tp ranks (moe_kl.shared_group)
-                    Fs, dsh = c.shared_intermediate_size // layout.attn_tp, layout.attn_coords(rank)[2]
                 Ld["gate"] = to(synth.full(p + "gate"))
                 Ld["sh_up_T"] = to(synth.rows(p + "shared_up_T", dsh * Fs, (dsh + 1) * Fs))
                 Ld["sh_down"] = to(synth.rows(p + "shared_down", dsh * Fs, (dsh + 1) * Fs))
                 ex = [synth.expert(i, e) for e in range(self.e0, self.e0 + self.e_per)]
-                if layout.moe_tp > 1:  # expert-TP (C1 layouts, moe agent: moe_etp.py): this rank's slices
-                    from .moe_etp import etp_slices
-                    ex = etp_slices(ex, layout, rank, c.moe_intermediate_size)
                 one_copy = os.environ.get("ERGO_MOE_ONE_COPY", "0") == "1" and layout.moe_tp == 1
                 if one_copy:  # kernel layout built on the host at load: the torch copy never reaches the device
-                    from merlin.serving.ergo.neuron.ops import moe_device as MD  # (moe agent; moe_kl.py reads it for torch MoE)
+                    from merlin.serving.ergo.neuron.ops import moe_device as MD
                     Lk = MD.ep_layer_weights(torch.stack([x[0] for x in ex]), torch.stack([x[1] for x in ex]),
                                              torch.stack([x[2] for x in ex]), torch.stack([x[3] for x in ex]),
                                              en[self.e0:self.e0 + self.e_per].float(),
                                              synth.full(p + "gate").to(torch.bfloat16), nh["router_bias"].float(),
                                              list(range(self.e_per)))
                     Lk["local"] = torch.arange(self.e0, self.e0 + self.e_per, dtype=torch.int64)
-                    Lk["local_rep"] = Lk["local"].float().view(1, -1).repeat(128, 1).contiguous()  # router tables
+                    Lk["local_rep"] = Lk["local"].float().view(1, -1).repeat(128, 1).contiguous()
                     self.__dict__.setdefault("_nki_L_load", {})[i] = {
                         k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in Lk.items()}
                 else:
@@ -846,8 +528,6 @@ class NeuronOps:
                     Ld["ups_s"] = to(torch.stack([x[1] for x in ex]))
                     Ld["downs"] = to(torch.stack([x[2] for x in ex]))
                     Ld["downs_s"] = to(torch.stack([x[3] for x in ex]))
-                # the rank's rows only: the [256, H] table (8 MiB per MoE layer, 0.49 GiB per core) is not kept (engine2,
-                # tools/hbm_budget.py); n no longer carries it into the FFN regions
                 Ld["enorm"] = to(en[self.e0:self.e0 + self.e_per].contiguous())
             else:
                 F = c.first_dense_intermediate_size // layout.dense_tp
@@ -864,13 +544,8 @@ class NeuronOps:
         for i in range(c.num_hidden_layers):
             n_pages = global_pages if c.is_global(i) else local_pages
             if c.is_global(i) and self.kv_fp8:  # FP8 global KV (kvquant.py): E4M3 pages + per-token fp32 scales
-                # E4M3 bytes as float8_e4m3fn (cp_attn.KV8_STORE "f8", attn j393: the KV write is an index_copy_ of
-                #   the fp8 rows, 0.024 ms vs 2.46 ms through uint8; CPU writes go through uint8 views, cp_attn._put8)
-                #   or uint8 ("u8"); zeros allocated as uint8 and viewed (an alias, no device op); the kernels read fp8
-                from .cp_attn import KV8_STORE
-                st = torch.float8_e4m3fn if KV8_STORE == "f8" else torch.uint8
-                self.pools[i] = (torch.zeros(n_pages * PAGE, kvh, D, dtype=torch.uint8, device=device).view(st),
-                                 torch.zeros(n_pages * PAGE, kvh, D, dtype=torch.uint8, device=device).view(st),
+                self.pools[i] = (torch.zeros(n_pages * PAGE, kvh, D, dtype=torch.uint8, device=device).view(torch.float8_e4m3fn),
+                                 torch.zeros(n_pages * PAGE, kvh, D, dtype=torch.uint8, device=device).view(torch.float8_e4m3fn),
                                  torch.ones(n_pages * PAGE, dtype=torch.float32, device=device),
                                  torch.ones(n_pages * PAGE, dtype=torch.float32, device=device))
                 continue
@@ -884,16 +559,10 @@ class NeuronOps:
     def _compile(self):
         if str(self.dev) == "cpu":  # CPU tests of the region bodies: eager
             self.r_attn, self.r_dense, self.r_moe = attn_body, ffn_dense_body, ffn_moe_body
-            self.r_attn_dbg = attn_body_dbg
             self.r_embed, self.r_head = embed_body, head_body
-            self.r_moe_pre = self.r_moe_dec = self.r_moe_pre_fill = None
-            from .moe_etp import ffn_moe_etp_body, moe_etp_decode_body
-            self.r_moe_etp, self.r_moe_etp_dec = ffn_moe_etp_body, moe_etp_decode_body
-            from .moe_kl import ffn_moe_kl_body, moe_decode_kl_body, moe_prefill_dense_body, moe_prefill_region_body
-            self.r_moe_kl, self.r_moe_pre1, self.r_moe_pre2 = ffn_moe_kl_body, moe_prefill_region_body, \
-                moe_prefill_dense_body
+            from .moe_kl import ffn_moe_kl_body, moe_decode_kl_body, moe_prefill_dense_body
+            self.r_moe_kl, self.r_moe_pre2 = ffn_moe_kl_body, moe_prefill_dense_body
             self.r_moe_dec_kl = moe_decode_kl_body
-            self.r_moe_fill, self.r_moe_pre, self.r_moe_dec = moe_post_prefill_body, moe_pre_body, moe_decode_region_body
             self.r_block = block_body
             self.r_cp = cp_attn_body
             self.r_lsync = lsync_body
@@ -909,26 +578,20 @@ class NeuronOps:
         comp = lambda f: torch.compile(f, backend=be, fullgraph=True, dynamic=False)  # noqa: E731
         self.r_attn = comp(attn_body)
         self.r_lsync = comp(lsync_body)
-        self.r_attn_dbg = comp(attn_body_dbg)
         self.r_dense = comp(ffn_dense_body)
         self.r_moe = comp(ffn_moe_body)
         self.r_embed = comp(embed_body)
         self.r_head = comp(head_body)
         self.r_block = comp(block_body)
-        from .moe_etp import ffn_moe_etp_body, moe_etp_decode_body
-        self.r_moe_etp, self.r_moe_etp_dec = comp(ffn_moe_etp_body), comp(moe_etp_decode_body)
-        from .moe_kl import ffn_moe_kl_body, moe_decode_kl_body, moe_prefill_dense_body, moe_prefill_region_body
-        self.r_moe_kl, self.r_moe_pre1, self.r_moe_pre2 = (comp(ffn_moe_kl_body), comp(moe_prefill_region_body),
-                                                           comp(moe_prefill_dense_body))
+        from .moe_kl import ffn_moe_kl_body, moe_decode_kl_body, moe_prefill_dense_body
+        self.r_moe_kl, self.r_moe_pre2 = comp(ffn_moe_kl_body), comp(moe_prefill_dense_body)
         self.r_moe_dec_kl = comp(moe_decode_kl_body)
         self.r_cp = comp(cp_attn_body)
         if self.cp > 1:
             from . import cp_attn as CPA
             CPA.kernels()
             self.cp_bodies = dict(qkv=comp(CPA.cp_pre_qkv_body), chunk=comp(CPA.cp_pre_chunk_body),
-                                  out=comp(CPA.cp_pre_out_body), chunks=comp(CPA.cp_pre_chunks_body))
-        self.r_moe_pre, self.r_moe_dec, self.r_moe_fill = (comp(moe_pre_body), comp(moe_decode_region_body),
-                                                           comp(moe_post_prefill_body))
+                                  out=comp(CPA.cp_pre_out_body))
 
     def reset(self) -> None:
         """Request-independent state only: zero the KV pools, drop the host store and per-step buffers."""
@@ -940,89 +603,60 @@ class NeuronOps:
         if getattr(self, "dspark", None) is not None:  # the draft ring too (warm-up / service reset)
             self.dspark.reset()
 
-    OPTIONS = {"pack_idx": int, "ship_cache": int, "reuse_aout": int, "fold_embed": int, "fold_head": int, "block_trace": int, "fresh_a": int, "place_gather": int, "attn_cur_kv": int, "attn0_split": int, "attn_kv_dep": int, "coll_copy": int, "coll_pad": int, "carry": int, "rm_all": int, "attn_ar_mode": str, "attn_dbg": int, "profile": bool, "attn_impl": str, "moe_impl": str, "block": int, "moe_prefill": str, "moe_decode": str, "block_prefill": int,
-               "cp_fixed_pages": int, "local_attn": str, "cp_stub": str, "verify_local": str,
-               "cp_prefill_flat": int, "cp_flat_dq": int, "attn_ar_rows": int}  # impls: "torch" (v0); kernels register more
+    OPTIONS = {
+        "profile": bool,
+        "block": int,
+        "block_prefill": int,
+        "cp_fixed_pages": int,
+        "cp_flat_dq": int,
+        "local_attn": str,
+        "moe_decode": str,
+        "moe_prefill": str,
+    }
 
     def set_option(self, key, value) -> dict:
         if key not in self.OPTIONS:
             raise KeyError(f"unknown engine option {key!r}; known: {sorted(self.OPTIONS)}")
         if key == "profile":
             self.profile = bool(value)
-        elif key in ("pack_idx", "ship_cache", "reuse_aout", "fold_embed", "fold_head", "block_trace", "fresh_a", "place_gather", "attn_dbg", "attn_cur_kv", "attn0_split", "attn_kv_dep", "coll_copy", "rm_all", "carry", "attn_ar_rows"):  # engine2 per-step host->device options (0 = off,
-            #   the default until device-checked): packed block inputs / device-tensor reuse / a_out reuse
-            self.options[key] = int(value)
-        elif key == "coll_pad":  # debug: distinct collective output shapes inside regions (COLL_PAD)
-            self.options[key] = int(value)
-            COLL_PAD[0] = int(value)
-        elif key == "attn_ar_mode":  # debug A/B of the block regions' attention all-reduce (neuron_ops._ar_mode)
-            if value not in ("ar", "ag_sum", "dep"):
-                raise ValueError(f"attn_ar_mode={value!r} (choices ar, ag_sum, dep)")
-            self.options[key] = value
         elif key in ("block", "block_prefill"):
             self.options[key] = max(1, int(value))
-            if key == "block_prefill":  # SP prefill block regions: one fixed CP chunk size (cp_attn.BLOCK_SP_C)
+            if key == "block_prefill":
                 from . import cp_attn as CPA
                 CPA.BLOCK_SP_C = 1024 if self.options[key] > 1 else 0
-        elif key == "cp_fixed_pages":  # engine2: CP decode indices at a fixed page count (one whole-step graph per batch
-            #                            bucket; with it the device always uses decode_gather_dyn: per-row folds)
+        elif key == "cp_fixed_pages":
             self.options[key] = max(0, int(value))
-        elif key == "cp_flat_dq":  # attn: FP8 global KV prefill chunks dequantized inside the page gather kernel
+        elif key == "cp_flat_dq":
             from . import cp_attn as CPA
             self.options[key] = int(value)
             CPA.FLAT_DQ = bool(self.options[key])
-        elif key == "cp_prefill_flat":  # attn: SP prefill steps' CP key chunks in ONE region per global layer, one
-            #   flat-kernel call per chunk over all groups' rows (cp_attn.cp_pre_chunks_body); 0 = per-chunk regions
-            self.options[key] = int(value)
-        elif key == "verify_local":  # attn (dspark verify A/B): the fused option's verify-launch local path, "" =
-            #   the default (fused_v: gathered write + nkilib block), "fused_t": the torch path on the transposed weights
-            if value not in ("", "fused_t", "fused_v"):
-                raise ValueError(f"verify_local={value!r} not available (choices ('', 'fused_t', 'fused_v'))")
-            self.options[key] = value
-        elif key == "cp_stub":  # attn, BENCH ONLY (wrong tokens): global CP decode layers with "proj" = zero q / k / v
-            #   and o-proj partial (the _qkv / o-proj ends' share), "all" = no global decode attention at all
-            if value not in ("", "proj", "all"):
-                raise ValueError(f"cp_stub={value!r} not available (choices ('', 'proj', 'all'))")
-            self.options[key] = value
-        elif key == "local_attn":  # attn: local decode attention ("nki": the core kernel; "fused": the whole layer's
-            #   attention in one nkilib block, local wqkv held transposed; ops/attn_local.py)
-            if value not in ("torch", "nki", "fused", "fusedn", "skip"):  # skip: bench only (share bound)
-                raise ValueError(f"local_attn={value!r} not available (choices ('torch', 'nki', 'fused', 'fusedn', "
-                                 "'skip'))")
+        elif key == "local_attn":
+            if value not in ("torch", "nki", "fused", "fusedn"):
+                raise ValueError(f"local_attn={value!r} not available (choices ('torch', 'nki', 'fused', 'fusedn'))")
             if value.startswith("fused") and (self.kvh != 1 or self.cfg.head_dim != 128):
                 raise ValueError(f"local_attn=fused needs 1 KV head per rank and head_dim 128 ({self.kvh}, "
                                  f"{self.cfg.head_dim})")
             was = self.options.get(key, "torch").startswith("fused")
-            if was != value.startswith("fused"):  # local layers' wqkv [(tq+2)*D, H] <-> [H, (tq+2)*D] (one copy at a time)
-                for Ld in self.L:  # on the host: eager .t().contiguous() of a device tensor raises on Neuron
-                    if Ld.get("kind") == "local":  #   lite (j307); 12.6 MB per layer once, one layer at a time
+            if was != value.startswith("fused"):  # local layers' wqkv [(tq+2)*D, H] <-> [H, (tq+2)*D]
+                for Ld in self.L:
+                    if Ld.get("kind") == "local":
                         w = Ld["wqkv"]
                         Ld["wqkv"] = w.cpu().t().contiguous().to(w.device)
             self.options[key] = value
-        elif key == "moe_decode":  # NKI EP decode MoE on the one kernel-layout copy, decode blocks too (moe_kl.py)
+        elif key == "moe_decode":
             if value not in ("torch", "nki"):
                 raise ValueError(f"moe_decode={value!r} not available (choices ('torch', 'nki'))")
             if value == "nki":
                 self._free_torch_experts = True
                 self._nki_moe_init()
             self.options["moe_decode"] = value
-        elif key == "moe_prefill":  # NKI option-A prefill MoE, torch decode; one (kernel-layout) expert copy (moe_kl.py)
-            # nki1: the whole layer in one region (device tables, all-to-all combine); nki2: same with the dense
-            # combine (reduce-scatter with the shared expert; moe agent, moe_kl.py)
-            if value not in ("torch", "nki", "nki1", "nki2"):
-                raise ValueError(f"moe_prefill={value!r} not available (choices ('torch', 'nki', 'nki1', 'nki2'))")
-            if value in ("nki", "nki1", "nki2"):
+        elif key == "moe_prefill":
+            if value not in ("torch", "nki2"):
+                raise ValueError(f"moe_prefill={value!r} not available (choices ('torch', 'nki2'))")
+            if value == "nki2":
                 self._free_torch_experts = True
                 self._nki_moe_init()
             self.options["moe_prefill"] = value
-        else:
-            ok = {"attn_impl": ("torch",), "moe_impl": ("torch", "nki", "nki_decode")}[key]
-            if value not in ok:
-                raise ValueError(f"{key}={value!r} not available (choices {ok})")
-            if key == "moe_impl" and value in ("nki", "nki_decode"):
-                self._free_torch_experts = value == "nki"
-                self._nki_moe_init()
-            self.options[key] = value
         return dict(self.options, profile=self.profile)
 
     def _nki_moe_init(self):
@@ -1041,71 +675,18 @@ class NeuronOps:
             if "ups" not in Ld:
                 continue
             up, us, dn, ds = (Ld[k].cpu() for k in ("ups", "ups_s", "downs", "downs_s"))
-            if self._free_torch_experts:  # full model: both copies do not fit (j156 / j224 OOM): free this layer's
-                for k in ("ups", "ups_s", "downs", "downs_s"):  # device copy BEFORE allocating its kernel copy
+            if self._free_torch_experts:
+                for k in ("ups", "ups_s", "downs", "downs_s"):
                     Ld.pop(k, None)
                 gc.collect()
             enorm = Ld["enorm"].cpu()
             Lk = MD.ep_layer_weights(up, us, dn, ds, enorm, Ld["gate"].cpu().to(torch.bfloat16),
                                      Ld["n"]["router_bias"].cpu(), list(range(self.e_per)))
             Lk["local"] = torch.tensor(loc, dtype=torch.int64)
-            Lk["local_rep"] = Lk["local"].float().view(1, -1).repeat(128, 1).contiguous()  # router tables input
+            Lk["local_rep"] = Lk["local"].float().view(1, -1).repeat(128, 1).contiguous()
             self._nki_L[i] = {k: (v.to(self.dev) if isinstance(v, torch.Tensor) else v) for k, v in Lk.items()}
 
-    def _moe_nki(self, i, x, a):
-        from merlin.serving.ergo.neuron.ops import moe_device as MD
-        Ld, Lk, lay = self.L[i], self._nki_L[i], self.layout
-        R = x.shape[0]
-        cfg = self.cfg
-        if R <= 16:  # decode: one region per MoE layer
-            return self._timed("moe_nki_dec", self.r_moe_dec, x, a, Ld["n"], Ld["gate"], self.rmask, Lk,
-                               Ld["sh_up_T"], Ld["sh_down"], top_k=cfg.num_experts_per_tok,
-                               scaling=cfg.moe_routed_scaling_factor, gath=self.coll.gath, red=self.coll.red)
-        # prefill (option A): router region -> host tables (sort / scatter do not compile on device, j90) -> kernels
-        x1, h, w8, ids = self._timed("moe_router", self.r_moe_pre, x, a, Ld["n"], Lk["gate_b"], Lk["bias_r"],
-                                     Ld["gate"], self.rmask, kernel_router=False, top_k=cfg.num_experts_per_tok,
-                                     scaling=cfg.moe_routed_scaling_factor, gath=self.coll.gath)
-        world, tp, dp = lay.moe_ep, lay.attn_tp, self.dp
-        T = h.shape[0]  # dp * R gathered rows (group-major)
-        # every rank owns the same number of rows (n_own; static shapes for the owner sum and the all-gather): when
-        # the rows do not divide evenly, the short ranks pad with a repeat of a real row summed with weight 0
-        # (moe agent; j147: R 188 over tp 16 gave 12 / 11-row owner sums -> mismatched all-gather, hang)
-        if dp > 1:  # owners: the token's own DP group, every tp-th row on each of its ranks
-            q = torch.arange(T)
-            owner = (q // R) * tp + (q % R) % tp
-            t_idx = lay.attn_coords(self.rank)[2]
-            n_own = -(-R // tp)
-            own = self.g * R + torch.arange(t_idx, R, tp)
-            pad_row = self.g * R
-            perm = torch.tensor([(j % tp) * n_own + j // tp for j in range(R)])
-            grp = "attn_tp"
-        else:
-            owner = torch.arange(T) % world
-            n_own = -(-T // world)
-            own = torch.arange(self.rank, T, world)
-            pad_row = 0
-            perm = torch.tensor([(j % world) * n_own + j // world for j in range(T)])
-            grp = "moe_ep"
-        # static per chunk size (no data dependence: every rank and warm-up's dummy-id precompile pick the same
-        # shape; j172): worst-case W and C (moe agent; data-dependent C from 5147984 removed)
-        from .moe_kl import prefill_capacity_static
-        W, C = prefill_capacity_static(T, self.e_per, world, n_own)
-        n_real = own.numel()
-        own = torch.cat([own, own.new_full((n_own - n_real,), pad_row)])
-        t = MD.prefill_tables_host(ids, w8, owner, own, Lk["local"], self.rank, world, W, C)
-        t["w_own"][n_real:] = 0.0
-        t["gidx"][n_real:] = -1  # pad rows gather nothing (sum 0)
-        if t.pop("overflow"):
-            self.log(f"moe prefill overflow at C={C} (layer {i}); rerun with a larger C")
-        td = {k: v.to(self.dev) for k, v in t.items()}
-        tb = dict(item_e=td["item_e"], item_src=td["item_src"], n_items=td["n_items"])
-        a2 = dict(slot_dst=td["slot_dst"], gidx=td["gidx"], w_own=td["w_own"])
-        return self._timed("moe_nki_pre", self.r_moe_fill, x1, h, Lk, tb, a2, perm.to(self.dev), Ld["sh_up_T"],
-                           Ld["sh_down"], Ld["n"], world=world, C=C, a2a=self.coll.a2a, ag=self.coll.ag,
-                           red=self.coll.red, own_group=grp)
-
-    LAG = 24  # NRT queues at most 63 executions per core ("Execution Queue Full", j139): wait on the output of the
-    #           launch LAG back (never the newest: the device queue stays busy)
+    LAG = 24  # NRT queues at most 63 executions per core: wait on the output LAG launches back
 
     def _timed(self, name, fn, *a, **k):
         if not self.profile:
@@ -1124,8 +705,6 @@ class NeuronOps:
 
     # ---------------------------------------------------------------------------------------------- engine API
     def run_ops(self, ops) -> None:
-        if KV_BATCH_OPS:
-            return self._run_ops_batched(ops)
         for op in ops:
             if op[0] in ("spill", "fill") and op[1] == "g" and self.cp > 1:  # striped: local page G // ns
                 G = op[2] if op[0] == "spill" else op[3]
@@ -1137,7 +716,7 @@ class NeuronOps:
                 _, pool, page, hid = op
                 ls = [i for i in self.pools if (self.L[i]["kind"] == "global") == (pool == "g")]
                 self.host[hid] = [tuple(t[page * PAGE:(page + 1) * PAGE].to("cpu", copy=True) for t in self.pools[i])
-                                  for i in ls]  # copy: .cpu() of a CPU pool is a view (CPU tests); FP8: + scales
+                                  for i in ls]
             elif op[0] == "fill":
                 _, pool, hid, page = op
                 ls = [i for i in self.pools if (self.L[i]["kind"] == "global") == (pool == "g")]
@@ -1146,117 +725,8 @@ class NeuronOps:
                         t[page * PAGE:(page + 1) * PAGE] = h.to(self.dev)
             elif op[0] == "hfree":
                 self.host.pop(op[1], None)
-            elif op[0] == "lsync":  # ring sync: owner -> helper local pages (a collective over attn_dp; generic:
-                #                     SP prefill of prefix-hit follow-ups, dspark verify streaks)
-                ring_sync(self, op, self.r_lsync)
-
-    def _kv_parts(self, pool: str):
-        """Per part index (K, V[, Ks, Vs]): the tuple of every layer's tensor of the pool kind ('g' / 'l')."""
-        ls = [i for i in sorted(self.pools) if (self.L[i]["kind"] == "global") == (pool == "g")]
-        return ls, tuple(tuple(self.pools[i][j] for i in ls) for j in range(len(self.pools[ls[0]])))
-
-    def _kv_buckets(self, pool: str):
-        """The pool kind's batch buckets: KV_BATCH_PAGES clamped to its pages (local pools are small) and to
-        KV_BATCH_BYTES of staged copy per batch (global FP8 ~0.53 MiB per page over 16 layers, local BF16 ~3 MiB over
-        48: 60 / 10 pages at 32 MiB)."""
-        key = (pool, KV_BATCH_PAGES, KV_BATCH_BYTES)
-        memo = self.__dict__.setdefault("_kvb_memo", {})
-        if key not in memo:
-            ls, parts = self._kv_parts(pool)
-            per = sum(t[:PAGE].numel() * t.element_size() for ts in parts for t in ts) if ls else 1
-            cap = max(1, KV_BATCH_BYTES // max(1, per))
-            memo[key] = sorted({min(b, cap, self.gp if pool == "g" else self.lp) for b in KV_BATCH_PAGES})
-        return memo[key]
-
-    def _kv_rows(self, pages, pool: str):
-        n = len(pages)
-        nb = next((b for b in self._kv_buckets(pool) if b >= n), n)
-        scratch = (self.gp if pool == "g" else self.lp) - 1
-        pg = torch.tensor(list(pages) + [scratch] * (nb - n), dtype=torch.long)
-        return (pg[:, None] * PAGE + torch.arange(PAGE)).reshape(-1), nb
-
-    def _run_ops_batched(self, ops) -> None:
-        """run_ops with the host tier's spill / fill ops batched (ERGO_KV_BATCH_OPS=1, scaffold's async-tier track):
-        consecutive spills (fills) of one pool kind become one gather region + one D2H copy per part (one H2D copy per
-        part + one scatter region), instead of one copy per page, layer and part. Same order semantics as run_ops: a
-        batch is flushed before any other op, a change of kind, or a page / host id seen twice."""
-        run, key, seen = [], None, set()
-
-        def flush():
-            nonlocal run, key, seen
-            if not run:
-                return
-            kind, pool = key
-            ls, parts = self._kv_parts(pool)
-            if kind == "spill":
-                rows, nb = self._kv_rows([pg for pg, _ in run], pool)
-                fn = self.__dict__.setdefault("_r_kvpack", kv_pack_body if self.cp_impl == "torch" else
-                                              self._comp_small(kv_pack_body))
-                st = [t.to("cpu") for t in fn(parts, rows.to(self.dev))]
-                for j, (_, hid) in enumerate(run):
-                    sl = slice(j * PAGE, (j + 1) * PAGE)
-                    self.host[hid] = [tuple(s_[li, sl].clone() for s_ in st) for li in range(len(ls))]
-            else:
-                rows, nb = self._kv_rows([pg for _, pg in run], pool)
-                staged = []
-                for jp in range(len(parts)):
-                    ex = self.host[run[0][0]][0][jp]
-                    buf = torch.zeros((len(ls), nb * PAGE) + tuple(ex.shape[1:]), dtype=ex.dtype)
-                    for j, (hid, _) in enumerate(run):
-                        for li in range(len(ls)):
-                            buf[li, j * PAGE:(j + 1) * PAGE] = self.host[hid][li][jp]
-                    staged.append(buf.to(self.dev))
-                if nb > len(run):  # padding rows write the scratch page with what it already holds (zeros moved in)
-                    pass
-                fn = self.__dict__.setdefault("_r_kvunpack", kv_unpack_body if self.cp_impl == "torch" else
-                                              self._comp_small(kv_unpack_body))
-                fn(parts, rows.to(self.dev), tuple(staged))
-            run, key, seen = [], None, set()
-
-        for op in ops:
-            if op[0] in ("spill", "fill") and op[1] == "g" and self.cp > 1:  # striped: local page G // ns
-                G = op[2] if op[0] == "spill" else op[3]
-                loc = self.smap.local_on(G, self.g, self.pair_u)
-                if loc is None:
-                    continue
-                op = (op[0], "g", loc, op[3]) if op[0] == "spill" else (op[0], "g", op[2], loc)
-            if op[0] in ("spill", "fill"):
-                k = (op[0], op[1])
-                ident = (op[2], op[3])
-                if key != k or ident[0] in seen or ident[1] in seen or len(run) >= self._kv_buckets(op[1])[-1]:
-                    flush()
-                    key = k
-                run.append((op[2], op[3]))
-                seen.update(ident)
-                continue
-            flush()
-            if op[0] == "hfree":
-                self.host.pop(op[1], None)
             elif op[0] == "lsync":
                 ring_sync(self, op, self.r_lsync)
-        flush()
-
-    def warm_kvops(self) -> None:
-        """ERGO_KV_BATCH_OPS: compile + load the batched spill / fill regions for every page bucket and pool kind
-        (scratch-page rows only: no data moves that matter). Rank-local (no collectives)."""
-        if not KV_BATCH_OPS:
-            return
-        for pool in ("g", "l"):
-            ls, parts = self._kv_parts(pool)
-            if not ls:
-                continue
-            for nb in self._kv_buckets(pool):
-                rows, _ = self._kv_rows([(self.gp if pool == "g" else self.lp) - 1] * nb, pool)
-                pk = self.__dict__.setdefault("_r_kvpack", kv_pack_body if self.cp_impl == "torch" else
-                                              self._comp_small(kv_pack_body))
-                st = pk(parts, rows.to(self.dev))
-                uk = self.__dict__.setdefault("_r_kvunpack", kv_unpack_body if self.cp_impl == "torch" else
-                                              self._comp_small(kv_unpack_body))
-                uk(parts, rows.to(self.dev), tuple(st))
-
-    def _comp_small(self, fn):
-        from libtorch_neuronx_lite.compile.native_backend import register
-        return torch.compile(fn, backend=register(), fullgraph=True, dynamic=False)
 
     def warm_lsync(self) -> None:
         """Compile + load the ring-sync region (one graph, LSYNC_PAGES padded): a no-op sync of scratch pages. Every
@@ -1316,10 +786,7 @@ class NeuronOps:
                 cpre = min(CPA.pow2_at_least(max(1, rep_p), 4), CPA.FLAT_PAGES)
                 if spl_p:
                     cpre = (cpre, "spl", min(CPA.pow2_at_least(spl_p, 4), CPA.FLAT_PAGES))
-            if int(self.options.get("cp_prefill_flat", 0) or 0) and c.get("kind") == "sp_prefill":  # attn: one chunks
-                #   region per global layer: its graph per (C, pow2 chunk count) (cp_attn._sp_chunks)
-                cpre = (cpre, CPA.pow2_at_least(-(-max(1, lp_) // cpre), 1))
-            if int(self.options.get("cp_flat_dq", 0) or 0):  # attn: the FP8 prefill chunks' dequant path (other graphs)
+            if int(self.options.get("cp_flat_dq", 0) or 0):
                 cpre = (cpre, "dq")
             cdec = fixed or CPA.pow2_at_least(max(1, lp_), 128)
         rows = B * n
@@ -1328,33 +795,29 @@ class NeuronOps:
         R = bucket(rows, (16, 64, 256, 1024, 2048, 4096)) if self.dp > 1 else bucket(rows)
         md = (self.options.get("moe_decode", "torch"), self.options.get("moe_prefill", "torch"))
         if n == 1:
-            md = md + (self.options.get("local_attn", "torch"), self.options.get("cp_stub", ""),
-                       self.options.get("verify_local", ""),
-                       int(self.options.get("attn_ar_rows", 0) or 0))  # attn: local decode
-            #   attention impl; bench-only global decode stub
+            md = md + (self.options.get("local_attn", "torch"),)
             R = bucket(rows, DECODE_ROWS)  # as plan_rows
             att = ("dec", bucket(B, attn_rows()), cdec if self.cp > 1 else kbucket(ctx), loc)
-            nb = int(self.options.get("block", 1)) if self.options.get("moe_impl", "torch") == "torch" else 1
-            if self.cp > 1:  # CP decode's attended rows (cp_attn, 869e948): Br 1 for a single-row step, else Bt
+            nb = int(self.options.get("block", 1))
+            if self.cp > 1:
                 Bt = self.cp * bucket(B, attn_rows())
                 att = att + (1 if (c.get("ng") or self.cp) * B == 1 else Bt,)
-            return att, R, bucket(B), ("block", nb, self.options.get("moe_impl")) + md
+            return att, R, bucket(B), ("block", nb) + md
         mp = self.options.get("moe_prefill", "torch")
-        blk = self.options.get("moe_impl", "torch") == "torch" and mp in ("torch", "nki1", "nki2")  # as ErgoEngine.forward
-        nbp = int(self.options.get("block_prefill", 1)) if blk else 1
+        nbp = int(self.options.get("block_prefill", 1))
         if c.get("kind") != "sp_prefill":
-            nbp = 1  # (ErgoEngine.forward: block prefill regions for SP steps only)
+            nbp = 1
         elif nbp > 1 and self.cp > 1:
-            cpre = ("n", -(-max(1, lp_) // CPA.BLOCK_SP_C)) if CPA.BLOCK_SP_C else cpre  # the chunk count
-            if CPA.BLOCK_SP_C and int(self.options.get("cp_flat_dq", 0) or 0):  # attn: (the dequant path, as above)
+            cpre = ("n", -(-max(1, lp_) // CPA.BLOCK_SP_C)) if CPA.BLOCK_SP_C else cpre
+            if CPA.BLOCK_SP_C and int(self.options.get("cp_flat_dq", 0) or 0):
                 cpre = (cpre, "dq")
         tq = bucket(n, (128, 256, 512, 1024, 2048, 4096))
         if c.get("kind") == "sp_prefill":
-            tq = max(tq, SP_TQ)  # (begin pads SP pieces)
+            tq = max(tq, SP_TQ)
         att = ("pre", B, tq, cpre if self.cp > 1 else kbucket(ctx), loc)
-        if c.get("kind") == "sp_prefill":  # local layers gather every group's K / V: other graphs
+        if c.get("kind") == "sp_prefill":
             att = att + ("sp",)
-        return att, R, bucket(B), ("block", nbp, self.options.get("moe_impl"), mp)
+        return att, R, bucket(B), ("block", nbp, mp)
 
     def shape_parts(self, c: dict) -> set:
         """The compiled graphs (regions) a case runs, one element each: a warm-up covers a step when it covers every
@@ -1484,15 +947,7 @@ class NeuronOps:
                     sr[b, :len(kpos)] = torch.tensor(pages)[kpos // PAGE - first] * PAGE + kpos % PAGE
                     kp[b, :len(kpos)] = kpos
                 cos, sin = rope_cos_sin(pos_all, self.cfg.head_dim, self.cfg.rope_theta)
-                idx[kind] = [rows, orows, cos, sin, qpos, sw, sr, kp]  # host: shipped by _dev_launches / packed
-            if int(self.options.get("place_gather", 0) or 0):  # gather-based a_out placement (place_rows; j291)
-                inv = torch.full((R + 1,), B * Tq, dtype=torch.long)
-                keep = torch.zeros(R + 1, 1, dtype=torch.bool)
-                for j, r in enumerate(orows.tolist()):
-                    if r < R:
-                        inv[r] = j
-                        keep[r] = True
-                idx["place"] = [inv, keep]
+                idx[kind] = [rows, orows, cos, sin, qpos, sw, sr, kp]
             return dict(B=B, Tq=Tq, idx=idx)
 
         span = {(sq.rid, sq.start): sp for sq, sp in zip(seqs, spans)}  # (batched dspark: a rid's verify pieces
@@ -1565,13 +1020,10 @@ class NeuronOps:
             ng_ = sum(sq.n for sq in allq if sq.group == gg)
             rma[gg * R:gg * R + min(ng_, R)] = 1.0
         self._rm_all_host = rma
-        for k in ("_dl", "_rmask_dev", "_rmask_all_dev", "_pk"):
+        for k in ("_dl", "_rmask_dev", "_rmask_all_dev"):
             self.__dict__.pop(k, None)
-        if getattr(self, "_aout_R", None) != R or not int(self.options.get("reuse_aout", 0) or 0):
-            # the attention-output buffer (option reuse_aout: reused while R stays; every row a
-            #   layer reads is written by that layer's launches first; padding rows only feed masked rows)
-            self.a_out = torch.zeros(R + 1, self.cfg.hidden_size, dtype=torch.float32, device=dev)
-            self._aout_R = R
+        self.a_out = torch.zeros(R + 1, self.cfg.hidden_size, dtype=torch.float32, device=dev)
+        self._aout_R = R
         mark("tail")
         # sampled rows of every DP group, in batch order (the head's gathered row blocks)
         self.samp = {g: [sq for sq in allq if sq.group == g and sq.sample] for g in groups}
@@ -1637,36 +1089,32 @@ class NeuronOps:
             if "spl" not in out:
                 out.pop("hsel", None)  # no split keys this step: no pair collectives (the gate)
             return out
-        ix = CPA.prefill_index(per_group, n, self.smap, self.g, self.pair_u, self.gp, dev,
-                               batch_sp=bool(int(self.options.get("cp_prefill_flat", 0) or 0)))
+        ix = CPA.prefill_index(per_group, n, self.smap, self.g, self.pair_u, self.gp, dev)
         gi = {g: torch.tensor([g], dtype=torch.long) for g in range(len(per_group))}
         return dict(wslot=ix["wslot"], spl=ix["spl"], rep=ix["rep"],
                     hs_own=torch.arange(self.tq), hs_all=torch.arange(2 * self.tq),
                     chunks=[(name, g, pg, bm, gi[g]) for name, g, pg, bm in ix["chunks"]],
-                    **({"spc": ix["spc"]} if ix.get("spc") else {}), **extra)  # host; shipped by _dev_launches
+                    **extra)
 
-    # ------------------------------------------------------------------- per-step index tensors to the device (engine2)
-    def _ship(self, path: str, t):
-        """Host tensor -> device, reusing the device tensor shipped under the same path when the contents did not
-        change (rows / masks / page tables repeat across decode steps; each `.to` costs ~1 ms on Neuron lite)."""
-        if str(self.dev) == "cpu":
-            return t
-        if not int(self.options.get("ship_cache", 0) or 0):  # off by default until device-checked (j243)
-            return t.to(self.dev)
-        cache = self.__dict__.setdefault("_dcache", {})
-        hit = cache.get(path)
-        if hit is not None and hit[0].shape == t.shape and hit[0].dtype == t.dtype and torch.equal(hit[0], t):
-            return hit[1]
-        d = t.to(self.dev)
-        cache[path] = (t.clone(), d)
-        return d
+    # ------------------------------------------------------------------- per-step index tensors to the device
+    def _ship(self, t):
+        return t if str(self.dev) == "cpu" else t.to(self.dev)
+
+    def _map_tensors(self, tree):
+        if isinstance(tree, torch.Tensor):
+            return self._ship(tree)
+        if isinstance(tree, dict):
+            return {k: self._map_tensors(v) for k, v in tree.items()}
+        if isinstance(tree, list):
+            return [self._map_tensors(v) for v in tree]
+        if isinstance(tree, tuple):
+            return tuple(self._map_tensors(v) for v in tree)
+        return tree
 
     def _dev_launches(self):
-        """self.launches with device index tensors (per-layer regions; block regions ship one packed buffer)."""
         dl = self.__dict__.get("_dl")
         if dl is None:
-            from .hostpack import map_tensors
-            dl = map_tensors(self.launches, self._ship, "ln")
+            dl = self._map_tensors(self.launches)
             self.__dict__["_dl"] = dl
         return dl
 
@@ -1675,7 +1123,7 @@ class NeuronOps:
         """[dp * R, 1] fp32: the step's row mask of every DP group, group-major (== gath(rmask)), host-built."""
         d = self.__dict__.get("_rmask_all_dev")
         if d is None:
-            d = self._ship("rmask_all", self._rm_all_host)
+            d = self._ship(self._rm_all_host)
             self.__dict__["_rmask_all_dev"] = d
         return d
 
@@ -1683,26 +1131,9 @@ class NeuronOps:
     def rmask(self):
         d = self.__dict__.get("_rmask_dev")
         if d is None:
-            d = self._ship("rmask", self._rm_host)
+            d = self._ship(self._rm_host)
             self.__dict__["_rmask_dev"] = d
         return d
-
-    def _packed(self, embed_ids=None):
-        """The step's block-region inputs in one transfer per dtype: (device buffers, spec) (hostpack.py)."""
-        pk = self.__dict__.get("_pk")
-        if pk is None:
-            from .hostpack import pack
-            tree = {"idx": [ln["idx"] for ln in self.launches], "rmask": self._rm_host, "rmask_all": self._rm_all_host,
-                    "head": self._head_rows(self._step_now)}
-            if embed_ids is not None:
-                R = self._aout_R
-                idp = torch.zeros(R, dtype=torch.long)
-                idp[:len(embed_ids)] = embed_ids
-                tree["emb"] = idp
-            bufs, spec = pack(tree)
-            pk = ({k: self._ship(f"pk/{k}", v) for k, v in bufs.items()}, spec)
-            self.__dict__["_pk"] = pk
-        return pk
 
     def embed(self, ids, R: int):
         idp = torch.zeros(R, dtype=torch.long)
@@ -1745,43 +1176,30 @@ class NeuronOps:
                             {k: v for k, v in Ld.items() if k != "kind"}, Kp, Vp, ln["idx"], sc,
                             B=ln["B"], Tq=ln["Tq"], tq=self.tq, D=c.head_dim, cp=self.cp, eps=c.rms_norm_eps,
                             scale=c.attn_scale, impl=self.cp_impl, ar=self.coll.ar, ag=self.coll.ag,
-                            a2a=self.coll.a2a, cp_stub=self.options.get("cp_stub", ""))
+                            a2a=self.coll.a2a)
                 continue
             rows, orows, cos, sin, qpos, sw, sr, kp = ln["idx"][Ld["kind"]]
-            dbg_ = int(self.options.get("attn_dbg", 0) or 0)
-            o_ = self._timed(f"attn_{Ld['kind']}_{'dec' if ln['Tq'] == 1 else 'pre'}",
-                        self.r_attn_dbg if dbg_ else self.r_attn, x, rows, orows, cos,
+            self._timed(f"attn_{Ld['kind']}_{'dec' if ln['Tq'] == 1 else 'pre'}",
+                        self.r_attn, x, rows, orows, cos,
                         sin, qpos, sw, sr, kp, Ld["n"]["attention_norm"], Ld["wqkv"], Ld["n"]["q_norm"],
                         Ld["n"]["k_norm"], Ld["wo_T"], Kp, Vp, self.a_out, B=ln["B"], Tq=ln["Tq"], tq=self.tq,
                         kvh=self.kvh, D=c.head_dim, eps=c.rms_norm_eps, local=local, scale=c.attn_scale,
-                        ar=self.coll.ar, ag=self.coll.ag, local_impl=self._local_impl(ln),
-                        **(dict(cur_kv=True) if int(self.options.get("attn_cur_kv", 0) or 0) else {}),
-                        **(dict(kv_dep=True) if int(self.options.get("attn_kv_dep", 0) or 0) else {}))
-            if dbg_ and isinstance(o_, tuple) and o_[1] is not None:
-                self.__dict__.setdefault("_attn_dbg", {})[i] = o_[1]
+                        ar=self.coll.ar, ag=self.coll.ag, local_impl=self._local_impl(ln))
 
     def _local_impl(self, ln) -> str:
-        """The local attention impl of a launch: a dspark verify block's decode launch (gathered K/V write) runs the
-        verify path: "fused_v" with the fused option (gathered write + nkilib block without its own write)."""
+        """The local attention impl of a launch: a dspark verify block's decode launch uses fused_v."""
         li = self.options.get("local_attn", "torch")
-        if self._spec_verify and ln["Tq"] == 1:
-            return (self.options.get("verify_local") or "fused_v") if str(li).startswith("fused") else \
-                ("torch" if li == "skip" else li)
+        if self._spec_verify and ln["Tq"] == 1 and str(li).startswith("fused"):
+            return "fused_v"
         return li
 
     def _ffn(self, i: int, x):
         c, Ld = self.cfg, self.L[i]
         a = self.a_out[:x.shape[0]]
-        impl = self.options.get("moe_impl")
-        if c.is_moe(i) and self.layout.moe_tp > 1:  # expert-TP MoE (moe agent: moe_etp.py)
-            from .moe_etp import etp_layer
-            return etp_layer(self, i, x, a)
-        if c.is_moe(i) and self.layout.moe_tp == 1:  # one kernel-layout expert copy (moe agent: moe_kl.py)
+        if c.is_moe(i) and self.layout.moe_tp == 1:  # one kernel-layout expert copy (moe_kl.py)
             from .moe_kl import kl_active, kl_layer
             if kl_active(self):
                 return kl_layer(self, i, x, a)
-        if c.is_moe(i) and (impl == "nki" or (impl == "nki_decode" and x.shape[0] <= 16)):
-            return self._moe_nki(i, x, a)
         if c.is_moe(i):
             return self._timed("ffn_moe", self.r_moe, x, a, Ld["n"], Ld["gate"], Ld["ups"], Ld["ups_s"], Ld["downs"],
                                Ld["downs_s"], Ld["enorm"], Ld["sh_up_T"], Ld["sh_down"], self.e0_t, self.rmask, eps=c.rms_norm_eps,
@@ -1791,91 +1209,55 @@ class NeuronOps:
                            gath=self.coll.gath, red=self.coll.red)
 
     def can_feed(self) -> bool:
-        """Step pipelining: the device-side token feed needs the first block to embed (block decode path, no packed
-        inputs, embedding folded, no split first attention)."""
-        o = self.options
-        return (int(o.get("block", 1)) > 1 and o.get("moe_impl", "torch") == "torch"
-                and not int(o.get("pack_idx", 0) or 0) and int(o.get("fold_embed", 1))
-                and not int(o.get("attn0_split", 0) or 0))
+        """Step pipelining: device-side token feed needs multi-layer decode blocks with embedded first block."""
+        return int(self.options.get("block", 1)) > 1
 
     def block(self, i0: int, n: int, x, embed_ids=None, head_step=None, feed=None, kprev=None):
-        """Layers i0 .. i0 + n - 1 in one compiled region (torch MoE path); the first block can also embed
-        (`embed_ids`: the step's fed tokens) and the last one run the LM head (`head_step`: returns (x, pair)).
-        Options fold_embed / fold_head = 0 run the embedding / head as their own regions instead (j281: multi-row
-        decode diverges inside the first block; bisect switches)."""
-        if embed_ids is not None and not int(self.options.get("fold_embed", 1)):
-            x = self.embed(embed_ids, self.a_out.shape[0] - 1)
-            embed_ids = None
-        if head_step is not None and not int(self.options.get("fold_head", 1)):
-            head_step = None  # (ErgoEngine then runs head_all's own head region)
-        split0 = int(self.options.get("attn0_split", 0) or 0)
-        if split0:  # option attn0_split (multi-row block bug fallback): the block's first attention in its own region(s)
-            if embed_ids is not None:
-                x = self.embed(embed_ids, self.a_out.shape[0] - 1)
-                embed_ids = None
-            self._attn(i0, x)
+        """Layers i0 .. i0 + n - 1 in one compiled region; the first block can embed (`embed_ids`) and the last
+        can run the LM head (`head_step`: returns (x, pair))."""
         c = self.cfg
         layers = list(range(i0, min(i0 + n, c.num_hidden_layers)))
         specs = tuple((self.L[i]["kind"], bool(c.is_moe(i))) for i in layers)
         ws = [{k: v for k, v in self.L[i].items() if k != "kind"} for i in layers]
         mkw = {}
-        if self.layout.moe_tp > 1:  # expert-TP MoE in the block (moe agent: moe_etp.py)
-            from .moe_etp import block_moe_args
-            mkw = block_moe_args(self, layers, ws, x)
-        else:
-            from .moe_kl import kl_active, kl_block_args
-            if kl_active(self):  # kernel-layout experts only (moe agent: moe_kl.py)
-                mkw = kl_block_args(self, layers, ws)
+        from .moe_kl import kl_active, kl_block_args
+        if kl_active(self):
+            mkw = kl_block_args(self, layers, ws)
         pools = [self.pools[i] for i in layers]
         lns = tuple((ln["B"], ln["Tq"]) for ln in self.launches)
         emb_args = head_args = None
-        if int(self.options.get("pack_idx", 0) or 0) and (embed_ids is not None or "_pk" in self.__dict__):
-            # engine2: the step's index tensors + rmask + embed ids + head rows in one transfer per dtype (j234: the
-            # ~20-25 separate transfers cost 32 ms per C1 decode step); unpacked inside the region (hostpack.py)
-            idx, pk = self._packed(embed_ids)
-            rmask = rmask_all = None
-            mkw["pk"] = pk
-            if embed_ids is not None:
-                emb_args = (None, self.emb, self.vlo)
-                x = None
-            if head_step is not None:
-                head_args = (None, self.final_norm, self.out, self.vlo)
-        else:
-            idx = [ln["idx"] for ln in self._dev_launches()]
-            rmask, rmask_all = self.rmask, (self.rmask_all if int(self.options.get("rm_all", 1)) else None)  # (rm_all 0:
-            #   the block MoE gathers the row mask itself, as before 89373f4; A/B)
-            if embed_ids is not None and feed is not None:  # step pipelining (feed = (prev pair, map, use) per row; a
-                #   dspark ahead verify step: ("spec", prev drafter output, piece index, use) per row)
-                spec_f = len(feed) == 4 and feed[0] == "spec"
-                if spec_f:
-                    feed = feed[1:]
-                R = self.a_out.shape[0] - 1
-                tmh = torch.zeros(3, R, dtype=torch.long)
-                tmh[0, :len(embed_ids)] = embed_ids
-                tmh[1, :len(feed[1])] = torch.as_tensor(feed[1], dtype=torch.long)
-                tmh[2, :len(feed[2])] = torch.as_tensor(feed[2], dtype=torch.long)
-                emb_args = (tmh.to(self.dev), self.emb, self.vlo, feed[0])
-                if spec_f:
-                    mkw["spec_feed"] = self.dspark.n
-                else:
-                    mkw["feed_world"] = self.layout.world
-                x = None
-            elif embed_ids is not None:
-                R = self.a_out.shape[0] - 1
-                idp = torch.zeros(R, dtype=torch.long)
-                idp[:len(embed_ids)] = embed_ids
-                emb_args = (idp.to(self.dev), self.emb, self.vlo)
-                x = None
-            if head_step is not None:
-                head_args = (self._head_rows(head_step).to(self.dev), self.final_norm, self.out, self.vlo)
+        idx = [ln["idx"] for ln in self._dev_launches()]
+        rmask, rmask_all = self.rmask, self.rmask_all
+        if embed_ids is not None and feed is not None:  # step pipelining / dspark ahead verify
+            spec_f = len(feed) == 4 and feed[0] == "spec"
+            if spec_f:
+                feed = feed[1:]
+            R = self.a_out.shape[0] - 1
+            tmh = torch.zeros(3, R, dtype=torch.long)
+            tmh[0, :len(embed_ids)] = embed_ids
+            tmh[1, :len(feed[1])] = torch.as_tensor(feed[1], dtype=torch.long)
+            tmh[2, :len(feed[2])] = torch.as_tensor(feed[2], dtype=torch.long)
+            emb_args = (tmh.to(self.dev), self.emb, self.vlo, feed[0])
+            if spec_f:
+                mkw["spec_feed"] = self.dspark.n
+            else:
+                mkw["feed_world"] = self.layout.world
+            x = None
+        elif embed_ids is not None:
+            R = self.a_out.shape[0] - 1
+            idp = torch.zeros(R, dtype=torch.long)
+            idp[:len(embed_ids)] = embed_ids
+            emb_args = (idp.to(self.dev), self.emb, self.vlo)
+            x = None
+        if head_step is not None:
+            head_args = (self._head_rows(head_step).to(self.dev), self.final_norm, self.out, self.vlo)
         ckw = {}
-        if self._kstk:  # dspark ahead verify: the k-stacked launches + the previous step's drafter output
+        if self._kstk:
             assert kprev is not None, "an ahead verify step's blocks need the previous step's drafter output"
             ckw.update(kprev=kprev, kstk=self._kstk, kahead=self.dspark.n)
-        if self._spec_on:  # dspark: the drafter's target layers in this block; the gathered local K/V write
+        if self._spec_on:
             cl = tuple(i - i0 for i in layers if i in self.dspark.cap_layers)
-            ckw.update(**(dict(spec_local=True, verify_local=self.options.get("verify_local", ""))
-                          if self._spec_verify else {}), **(dict(caps=cl) if cl else {}))
+            ckw.update(**(dict(spec_local=True) if self._spec_verify else {}), **(dict(caps=cl) if cl else {}))
         out_ = self._timed(f"block{len(layers)}" + ("e" if emb_args else "") + ("h" if head_args else ""),
                            self.r_block, x, self.a_out, ws, pools, idx, rmask, self.e0_t, emb_args, head_args,
                            specs=specs, lns=lns, tq=self.tq, kvh=self.kvh, D=c.head_dim, eps=c.rms_norm_eps,
@@ -1883,28 +1265,11 @@ class NeuronOps:
                            ar=self.coll.ar, gath=self.coll.gath, red=self.coll.red, ag=self.coll.ag,
                            cp=self.cp, cp_impl=self.cp_impl, a2a=self.coll.a2a,
                            local_impl=self.options.get("local_attn", "torch"), rmask_all=rmask_all,
-                           cp_stub=self.options.get("cp_stub", ""),
-                           **(dict(trace=True) if int(self.options.get("block_trace", 0) or 0) else {}),
-                           **(dict(fresh_a=True) if int(self.options.get("fresh_a", 0) or 0) else {}),
-                           **(dict(ar_mode=self.options["attn_ar_mode"]) if self.options.get("attn_ar_mode") else {}),
-                           **(dict(cur_kv=True) if int(self.options.get("attn_cur_kv", 0) or 0) else {}),
-                           **(dict(skip_attn0=True) if split0 else {}),
-                           **(dict(kv_dep=True) if int(self.options.get("attn_kv_dep", 0) or 0) else {}),
-                           **(dict(ar_rows=True) if int(self.options.get("attn_ar_rows", 0) or 0) else {}),
-                           **(dict(carry=self.__dict__.setdefault("_cslot", torch.tensor([self.g], device=self.dev)))
-                              if int(self.options.get("carry", 0) or 0) else {}),
-                           **(dict(one=self.__dict__.setdefault("_one", torch.ones((), device=self.dev)))
-                              if int(self.options.get("coll_copy", 0) or 0) else {}),
                            **ckw, **mkw)
-        if ckw.get("caps"):  # dspark: (x[, pair], rows after the cap layers)
+        if ckw.get("caps"):
             for k_, i in enumerate(i for i in layers if i in self.dspark.cap_layers):
                 self.caps[i] = out_[-1][k_]
             out_ = out_[:-1] if head_args is not None else out_[0]
-        if int(self.options.get("block_trace", 0) or 0):  # debug: (x, pair, a per layer, x per layer)
-            x_, pair_, ta, tx, tdbg = out_
-            loc = [i for i in layers if (self.L[i]["kind"] == "local" or self.cp <= 1) and not (split0 and i == i0)]
-            self.__dict__["_btrace"] = (layers, ta, tx, loc, tdbg)
-            return (x_, pair_) if head_args is not None else x_
         return out_
 
     def _head_rows(self, step):
@@ -1926,7 +1291,7 @@ class NeuronOps:
             groups = list(range(self.dp)) if self.dp > 1 else [self.g]
             index = {sq.rid: gi * Ts + j for gi, g in enumerate(groups) for j, sq in enumerate(self.samp.get(g, []))}
             keep = (x, self.a_out, self.launches) + tuple(self.__dict__.get(k) for k in ("_dl", "_rmask_dev",
-                                                                                       "_rmask_all_dev", "_pk"))
+                                                                                       "_rmask_all_dev"))
             return HeadPending(pair, index, self.layout.world, keep)
         return self._head_tokens(pair, Ts)
 
@@ -1969,30 +1334,6 @@ class HeadPending:
         return self._res
 
 
-COLL_PAD = [0, 0]  # debug option coll_pad (lead, after dspark's j338 dump: early collective outputs read late come back
-#   zero): [on, call counter]; each collective call traced into a region gets a distinct row padding (+1, +2, ...) so
-#   no two collectives of a region share an output shape (defeats shape-keyed buffer reuse); block_body resets it
-
-
-def _pad_next() -> int:
-    COLL_PAD[1] += 1
-    return COLL_PAD[1]
-
-
-def _pad_rows(t, p: int):
-    return torch.cat([t, t.new_zeros((p,) + tuple(t.shape[1:]))])
-
-
-def _pad_blocks(t, G: int, p: int):  # [G * m, ...] -> [G * (m + p), ...] (each rank's block padded)
-    m = t.shape[0] // G
-    v = t.reshape((G, m) + tuple(t.shape[1:]))
-    return torch.cat([v, v.new_zeros((G, p) + tuple(t.shape[1:]))], dim=1).reshape((G * (m + p),) + tuple(t.shape[1:]))
-
-
-def _unpad_blocks(o, G: int, m: int, p: int):  # [G * (m + p), ...] -> [G * m, ...]
-    return o.reshape((G, m + p) + tuple(o.shape[1:]))[:, :m].reshape((G * m,) + tuple(o.shape[1:]))
-
-
 class Coll:
     """Group name -> process group, functional collectives usable inside compiled regions. `dp` > 1: `gath` /
     `red` move rows between a DP group and the whole world (all-gather over attn_dp; reduce-scatter over the world
@@ -2000,10 +1341,6 @@ class Coll:
 
     def __init__(self, groups: dict, dp: int = 1, cpu: bool = False, g: int = 0, world: int = 1):
         self.groups, self.dp, self.cpu, self.g, self.world = groups, dp, cpu, g, world
-        # CPU emulation (gloo): classic synchronous c10d collectives instead of functional ones (engine2, lead's tcache
-        # item: 'free(): invalid pointer' in ProcessGroupGloo::runLoop while a functional all_gather was waited on;
-        # whole_step[16-2-kvsg8] under MALLOC_CHECK_=3: functional 1 abort / 8 runs, sync 0 / 10). Default on for CPU
-        # runs (ERGO_CPU_SYNC_COLL=0: the functional path); device: functional collectives traced into regions
         self.sync = cpu and os.environ.get("ERGO_CPU_SYNC_COLL", "1") == "1"
 
     def _sync_ar(self, t, g):
@@ -2031,16 +1368,6 @@ class Coll:
         g = self.groups[name]
         if g is None:
             return t
-        if COLL_PAD[0] and t.dim() >= 1:  # (debug coll_pad: distinct output shape per call)
-            import torch.distributed as dist
-            G, p = dist.get_world_size(g), _pad_next()
-            m = t.shape[0] // G
-            COLL_PAD[0] = 0
-            try:
-                o = self.rs(_pad_blocks(t, G, p), name)
-            finally:
-                COLL_PAD[0] = 1
-            return o[:m]
         if self.cpu:  # gloo has no reduce-scatter: all-reduce, keep this rank's block
             import torch.distributed as dist
             full = self._sync_ar(t, g) if self.sync else self._w(fc.all_reduce(t, "sum", g))
@@ -2054,8 +1381,7 @@ class Coll:
         return t if self.dp == 1 else self.ag(t, "attn_dp")
 
     def own(self, t):
-        """This rank's DP group's rows of a group-major [dp * n, ...] tensor (the decode MoE's ax_all residual;
-        same index-input selection as `red`)."""
+        """This rank's DP group's rows of a group-major [dp * n, ...] tensor."""
         if self.dp == 1:
             return t
         n = t.shape[0] // self.dp
@@ -2068,8 +1394,7 @@ class Coll:
         if t.shape[0] % self.world:  # small decode row buckets (dp * R < world): all-reduce, keep this group's rows
             n = t.shape[0] // self.dp
             sel = (getattr(self, "gsel", None) or {}).get(n)
-            if sel is not None:  # by an index INPUT: a constant narrow(g * n) made every DP group's graph different,
-                #                  so warm-up phase A (rank-split precompile) missed 3 of 4 groups' NEFFs (j221)
+            if sel is not None:
                 return self.ar(t, "world").index_select(0, sel)
             return self.ar(t, "world").narrow(0, self.g * n, n)
         return self.ag(self.rs(t, "world"), "attn_tp")
@@ -2077,25 +1402,14 @@ class Coll:
     def ar(self, t, name):
         import torch.distributed._functional_collectives as fc
         g = self.groups[name]
-        if g is not None and COLL_PAD[0] and t.dim() >= 1:  # (debug coll_pad)
-            n = t.shape[0]
-            return self._w(fc.all_reduce(_pad_rows(t, _pad_next()), "sum", g))[:n]
         if g is not None and self.sync:
             return self._sync_ar(t, g)
         return t if g is None else self._w(fc.all_reduce(t, "sum", g))
 
     def a2a(self, t, name):
-        """Equal-split all-to-all over the group: t [n_ranks * m, ...] -> [n_ranks * m, ...], block j of the output
-        came from rank j (static shapes: route rows padded to a fixed capacity per destination). MoE prefill combine
-        (lead decision, option A): per-route bf16 rows to each token's owning DP group."""
+        """Equal-split all-to-all over the group."""
         import torch.distributed._functional_collectives as fc
         g = self.groups[name]
-        if g is not None and COLL_PAD[0] and t.dim() >= 1:  # (debug coll_pad)
-            import torch.distributed as dist
-            G, p = dist.get_world_size(g), _pad_next()
-            m = t.shape[0] // G
-            o = self._w(fc.all_to_all_single(_pad_blocks(t, G, p).contiguous(), None, None, g))
-            return _unpad_blocks(o, G, m, p)
         if g is not None and self.sync:
             return self._sync_a2a(t, g)
         return t if g is None else self._w(fc.all_to_all_single(t.contiguous(), None, None, g))
@@ -2103,11 +1417,6 @@ class Coll:
     def ag(self, t, name):
         import torch.distributed._functional_collectives as fc
         g = self.groups[name]
-        if g is not None and COLL_PAD[0] and t.dim() >= 1:  # (debug coll_pad)
-            import torch.distributed as dist
-            G, p, n = dist.get_world_size(g), _pad_next(), t.shape[0]
-            o = self._w(fc.all_gather_tensor(_pad_rows(t, p).contiguous(), 0, g))
-            return _unpad_blocks(o, G, n, p)
         if g is not None and self.sync:
             return self._sync_ag(t, g)
         return t if g is None else self._w(fc.all_gather_tensor(t.contiguous(), 0, g))

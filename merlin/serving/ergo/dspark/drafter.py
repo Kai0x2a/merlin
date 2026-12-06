@@ -132,13 +132,9 @@ def synth_draft(tcfg, layers: int = 2, inter: int = 256, rank: int = 16, window:
 
 
 # ------------------------------------------------------------------------------------------------ region bodies
-CH_DEC, CH_PRE = 8, int(os.environ.get("ERGO_DSPARK_CH_PRE", "256"))  # context-write rows per DP group per call:
-#                          decode / verify steps, prefill chunks (fixed
-#                          shapes: one graph each, bounded transient memory at any context; j331 OOMed at ~55k)
+CH_DEC, CH_PRE = 8, int(os.environ.get("ERGO_DSPARK_CH_PRE", "256"))
 BIG = 1.0e9
-AG_ALIGN = int(os.environ.get("ERGO_DSPARK_AG_ALIGN", "128"))  # the head's per-rank all-gather payload, padded to a
-# multiple of AG_ALIGN fp32 (512 B): [max, id, w1 row (r)] = 2 + r = 258 fp32 (1032 B) is the drafter's one unaligned
-# collective payload, a suspect for j338's device drafts [0, 0, ~251k] (bench_drafter --check probes it); 0 = unpadded
+AG_ALIGN = 128  # pad world all-gather payload to 128 fp32 (512 B) alignment
 
 
 def _ctx_write(caps, rows, slots, newpos, ccos, csin, fc_s, hn_w, kp, vp, kn, RK, RV, RP, *, eps, kvh, D, mm, ag):
@@ -405,15 +401,8 @@ class Drafter:
         self.w1 = to(g("markov_head.markov_w1.weight") if w1_rep else  # replicated [V, r] or this rank's vocab rows
                      g("markov_head.markov_w1.weight", li * vs, (li + 1) * vs))
         self.w2s = to(g("markov_head.markov_w2.weight", li * vs, (li + 1) * vs))
-        # K ring layout: 1 = transposed [kvh, D, RT] (scores without a per-step transpose; the context write scatters
-        # along the last dim), 0 = [RT, kvh, D] (row writes; scores transpose the ring). Env ERGO_DSPARK_KT.
-        self.kt = int(kt if kt is not None else os.environ.get("ERGO_DSPARK_KT", "1"))
-        # ring attention: "nki" (attn's kernel, ergo/neuron/ops/attn_draft.py; the device default since j351: 5 layers
-        # 4.14 -> 2.09 ms at window 4096, drafts == the CPU einsum reference) or "torch" (the einsums; CPU default).
-        # Env ERGO_DSPARK_RING. The kernel streams the ring in PSUM-bank chunks (any window, b55331f); it needs
-        # N * gq <= 128 query rows, else the einsums run.
-        dflt = "torch" if str(dev) == "cpu" else "nki"
-        self.ring_impl = os.environ.get("ERGO_DSPARK_RING", dflt)
+        self.kt = int(kt if kt is not None else 1)  # transposed K ring [kvh, D, RT]
+        self.ring_impl = "torch" if str(dev) == "cpu" else "nki"
         self._alloc_ring(ring)
         self.ring_rid = None
         self.override = None  # tests: f(rid, anchor, apos, drafts) -> drafts (forced acceptance patterns)
@@ -713,39 +702,10 @@ class Drafter:
         drafts = [int(x) for x in drafts]
         self._prev_drafts, self._prev_k = drafts, k
         self._prev_kdev = int(k_dev)  # (the device's k: rank-uniform without any host history; _resolve_ahead)
-        if os.environ.get("ERGO_DSPARK_DUMP") and self.ops.rank == 0:  # device diagnosis (j335: 0 drafts accepted)
-            self._dump(batch, rid, meta, rows, tokens, k, g_dev, k_dev, anchor, apos, drafts)
         self.stats["proposed"] += len(drafts)
         self.timing.append(dict(self._t))
         out[rid] = SpecOut(tokens, drafts)
         return out
-
-    def _dump(self, batch, rid, meta, rows, tokens, k, g_dev, k_dev, anchor, apos, drafts) -> None:
-        """ERGO_DSPARK_DUMP=<file> (rank 0): one JSON line per sampled spec step - host tokens vs the device accept,
-        the drafts, the ring's admitted context (stored positions in (apos - window, apos)) and the captured rows'
-        norms per target layer (the first ERGO_DSPARK_DUMP_STEPS steps; default 200)."""
-        n_ = self.__dict__.setdefault("_dumped", 0)
-        if n_ >= int(os.environ.get("ERGO_DSPARK_DUMP_STEPS", "200")):
-            return
-        self._dumped = n_ + 1
-        rp = self.RP.cpu()
-        ok = (rp < apos) & (rp > apos - self.window)
-        caps = {}
-        try:
-            r0 = [i for i, s_ in enumerate(s for s in batch.seqs if s.group == self.ops.g)
-                  if s_.rid == rid][:1]
-            for li in self.cap_layers:
-                c = self.ops.caps[li].float().cpu()
-                caps[li] = round(float(c[r0[0] if r0 else 0].norm()), 3)
-        except Exception as e:  # noqa: BLE001
-            caps = {"error": repr(e)[:200]}
-        rec = dict(step=batch.step, rid=rid, mode=meta["mode"], S=meta["S"], start=rows[0].start, end=rows[-1].end,
-                   tokens=tokens, g_dev=[int(x) for x in g_dev], k=k, k_dev=int(k_dev), anchor=anchor, apos=apos,
-                   drafts=drafts, ring_admitted=int(ok.sum()), ring_written=int((rp >= 0).sum()),
-                   ring_minmax=[int(rp[rp >= 0].min()) if (rp >= 0).any() else None, int(rp.max())],
-                   cap_norms=caps, group=self.ops.g)
-        with open(os.environ["ERGO_DSPARK_DUMP"], "a") as f:
-            f.write(json.dumps(rec) + "\n")
 
 
 class SpecPending:

@@ -144,21 +144,14 @@ def test_set_option_fused_transposes_on_host(tmp_path):
         for Ld, w in zip(loc, orig):
             assert torch.equal(Ld["wqkv"], w.t()) and Ld["wqkv"].is_contiguous()
             Ld["wqkv"] = _DevW(Ld["wqkv"])
-        ops._spec_verify = True  # dspark verify launch: the fused option's verify path (verify_local A/B knob)
+        ops._spec_verify = True  # dspark verify launch: fused option uses fused_v
         assert ops._local_impl({"Tq": 1}) == "fused_v"
-        ops.set_option("verify_local", "fused_t")
-        assert ops._local_impl({"Tq": 1}) == "fused_t"
-        ops.set_option("verify_local", "")
-        assert ops._local_impl({"Tq": 1}) == "fused_v"
-        with pytest.raises(ValueError):
-            ops.set_option("verify_local", "torch")
         ops._spec_verify = False
         ops.set_option("local_attn", "torch")
         for Ld, w in zip(loc, orig):
             assert torch.equal(Ld["wqkv"], w)
         ops._spec_verify = True
-        ops.set_option("verify_local", "fused_v")
-        assert ops._local_impl({"Tq": 1}) == "torch"  # (no fused option: verify runs torch whatever verify_local)
+        assert ops._local_impl({"Tq": 1}) == "torch"
         ops._spec_verify = False
     finally:
         dist.destroy_process_group()

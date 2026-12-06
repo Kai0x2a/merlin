@@ -208,82 +208,24 @@ class LayoutConfig:
                 f"tp{self.attn_tp}; moe ep{self.moe_ep} tp{self.moe_tp}; dense tp{self.dense_tp}; lm tp{self.lm_tp}")
 
 
-# Placeholder presets: valid shapes for tests and bring-up, NOT a decision (the simulator workstream picks the real ones
-# and adds them here or as JSON next to its sweep).
 PRESETS: dict[str, LayoutConfig] = {
-    "tp8dp8-ep64": LayoutConfig(name="tp8dp8-ep64", replicas=1, attn_tp=8, attn_cp=1, attn_dp=8, moe_ep=64, moe_tp=1,
-                                dense_tp=8, lm_tp=8, notes="one replica; attention TP8 x DP8; experts EP64"),
-    "tp8dp4-ep32x2": LayoutConfig(name="tp8dp4-ep32x2", replicas=2, attn_tp=8, attn_cp=1, attn_dp=4, moe_ep=32,
-                                  moe_tp=1, dense_tp=8, lm_tp=8, notes="two replicas of 32 cores"),
-    "tp16-ep16tp4": LayoutConfig(name="tp16-ep16tp4", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=16,
-                                 moe_tp=4, dense_tp=16, lm_tp=16, notes="KV heads replicated x2; expert TP4"),
-    "cp4tp8dp2-ep64": LayoutConfig(name="cp4tp8dp2-ep64", replicas=1, attn_tp=8, attn_cp=4, attn_dp=2, moe_ep=64,
-                                   moe_tp=1, dense_tp=8, lm_tp=8, notes="context parallel 4 for long prompts"),
-    # the simulator's layout v0 (docs/DESIGN.md "Layout decision (v0)"), C32: local layers TP8 x DP8, global layers
-    # TP8 x CP8 over the 8 DP groups, MoE EP64 with all-gather dispatch (router on own rows), shared expert + dense
-    # layer 0 TP64, lm_head over 64, embedding in host DRAM. Collective plan per layer:
-    #   attention o-proj: all_reduce("attn_tp")            global decode: Q all_gather + (o, m, l) exchange ("global_cp")
-    #   MoE dispatch: all_gather(rows, "attn_dp")          MoE combine: reduce_scatter(partials, "world") then
-    #   all_gather(rows / 8, "attn_tp") back to the DP group's rows; shared / dense: partials summed in the same RS
-    "v0-c32": LayoutConfig(name="v0-c32", replicas=1, attn_tp=8, attn_cp=1, attn_dp=8, moe_ep=64, moe_tp=1,
-                           dense_tp=64, lm_tp=64, global_cp_over_dp=True, moe_dispatch="all_gather",
-                           embed_on_host=True, rank_map="chipstride8", notes="sim layout v0 (C32)"),
-    # the simulator's layout v1 (docs/DESIGN.md "Layout decision (v1)"): attention TP16 with each KV head split by
-    # context over its 2 ranks, 4 DP groups, global layers CP4 over the DP groups; C32 MoE EP64 all-gather dispatch
-    # (prefill combine: all-to-all of per-route rows to the owning DP group); C1 MoE EP8 x expert-TP8, 4-layer blocks.
     "v1-c32": LayoutConfig(name="v1-c32", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=64, moe_tp=1,
                            dense_tp=64, lm_tp=64, global_cp_over_dp=True, kv_split=True, embed_on_host=True,
-                           notes="sim layout v1 (C32), target preset; TP16 = 16 consecutive cores, CP4 = stride 16 (j85)"),
-    "v1-c1": LayoutConfig(name="v1-c1", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=8, moe_tp=8,
-                          dense_tp=64, lm_tp=64, global_cp_over_dp=True, kv_split=True, embed_on_host=True,
-                          block_layers=4, moe_cells="chipstride8",
-                          notes="sim layout v1 (C1), target preset; MoE EP8 x ETP8 on the chip-stride / chip-pair cells"),
-    # v1-lite: the v1 rank map and sharding (TP16 consecutive x 4 DP groups, EP64, dense / shared / lm over 64) without
-    # CP for the global layers and without the KV-head split (each group keeps its sequences' KV; the KV-split pair
-    # stores the same head): the simplest correct v1-compatible data flow, served by the region ops today. Reads the
-    # shards-v1-c32 weights (same slices).
-    "v1lite-c32": LayoutConfig(name="v1lite-c32", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=64, moe_tp=1,
-                               dense_tp=64, lm_tp=64, notes="v1 sharding, no CP / KV split (seed engine)"),
-    # v1-lite attention with the C1 MoE: EP8 x expert-TP8 on the chip-stride cells (moe agent: engine/moe_etp.py;
-    # reads the shards-v1-c1 expert slices, remapped from the shard dir's linear (ep, tp) numbering)
-    "v1lite-c1": LayoutConfig(name="v1lite-c1", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=8, moe_tp=8,
-                              dense_tp=64, lm_tp=64, moe_cells="chipstride8",
-                              notes="v1 sharding, no CP / KV split; MoE EP8 x ETP8 (C1)"),
-    # v1-lite + context parallelism of the 16 global layers over the 4 DP groups (engine2, cp_attn.py): global pages
-    # striped by DP group (page j of a sequence on group j % 4), so one sequence can use all 4 groups' global pools
-    # (4 x the v1-lite cap); the KV-split pair still replicates its head. Same weights as v1lite-c32 / v1-c32.
+                           notes="v1 sharding (TP16 x DP4, EP64, CP4 + KV split)"),
+    # C1 default: global layers CP4 over 4 DP groups, BF16 KV, no KV split
     "v1cp-c32": LayoutConfig(name="v1cp-c32", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=64, moe_tp=1,
                              dense_tp=64, lm_tp=64, global_cp_over_dp=True,
-                             notes="v1 sharding, global layers CP4 over the DP groups (stride 16), no KV split"),
-    # v1cp-c32 + the KV split across the TP16 pair (engine2): the 2 ranks of a KV head hold alternate stripes of its
-    # global pages (8 stripes: page j on DP group j % 4, pair position (j % 8) // 4), so each rank reads half the
-    # global KV per decode step and stores half; the pair all-gathers its queries and its partials (cp_attn.py)
-    "v1cps-c32": LayoutConfig(name="v1cps-c32", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=64, moe_tp=1,
-                              dense_tp=64, lm_tp=64, global_cp_over_dp=True, kv_split=True,
-                              notes="v1cp-c32 + KV split across the TP16 pair (8 global stripes)"),
-    # the gated split (engine2, j178: the split loses at <= 64k, wins 2x at >= 256k): a sequence's first 256k tokens stay
-    # replicated in the pair (H4 over ctx/4: today's cost), its tail beyond 256k is split (H8 over ctx/8). With the C32
-    # pools (2050 global pages per rank): 1281 replicated + 768 split pages per rank -> one 1M request still fits (2048
-    # replicated + 6144 split pages) and the node holds 4 x 1281 + 8 x 768 = 11268 pages (1.44M tokens) vs 1.05M today
+                             notes="global layers CP4 over DP groups (stride 16), BF16 KV"),
+    # Gated KV split (first 256k tokens replicated per TP pair, tail split across pair)
     "v1cpsg-c32": LayoutConfig(name="v1cpsg-c32", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=64, moe_tp=1,
                                dense_tp=64, lm_tp=64, global_cp_over_dp=True, kv_split=True, kv_split_from=262144,
                                kv_split_rep_pages=1281,
-                               notes="v1cp-c32 + the KV split for the part of each sequence beyond 256k tokens"),
-    # the gated split with FP8 global KV (operator decision 2026-12-03; kvquant.py): an FP8 page + scales = 0.516 MiB
-    # per rank (BF16 1 MiB). Pools 3900 per rank (the bytes of the proven BF16 2050; j209: hbm_budget's 24 GiB ceiling
-    # was too high, 3600 / 3800 BF16 failed a NEFF load; 7300 FP8 would too) = 3131 replicated + 768 split pages per
-    # rank -> one 1M request fits; the node holds 4 x 3131 + 6144 = 18668 pages (2.4M tokens). Raise both together
-    # once decode_bench's headroom probe (j214) measures the edge
+                               notes="CP4 + gated KV split beyond 256k tokens (BF16)"),
+    # C32 default: gated KV split at 256k with FP8 (E4M3) global KV
     "v1cpsg8-c32": LayoutConfig(name="v1cpsg8-c32", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=64, moe_tp=1,
                                 dense_tp=64, lm_tp=64, global_cp_over_dp=True, kv_split=True, kv_split_from=262144,
                                 kv_split_rep_pages=3131, global_kv_dtype="fp8",
-                                notes="v1cpsg-c32 with FP8 (E4M3, per-token scales) global KV"),
-    # the FP8 gated split with a 64k gate (engine2, scaffold's C32 FP8 run; j407: decode at 128k with every row split
-    # 186.8 ms/step with attn's one-call split step ERGO_CP_SPL_MERGE=1, vs 170 ms unsplit / 212 ms split without it).
-    # 3900 pages per rank: 2048 replicated (a sequence's first 512 pages, 64k tokens; j0 = 512 = 64 x ns 8) + 1851 split
-    # -> node-wide 4 x 2048 + 8 x 1851 = 23000 pages (2.94M tokens; v1cpsg8-c32 18668 = 2.39M), one request up to 15320
-    # pages (1.96M tokens). Trade-off: the replicated region (contexts' first 64k) holds 8192 pages node-wide (1.05M
-    # tokens, 16 requests' full 64k prefixes; v1cpsg8-c32 12524 below its 256k gate)
+                                notes="CP4 + gated KV split at 256k with FP8 (E4M3) global KV"),
     "v1cpsg8-c32-g64k": LayoutConfig(name="v1cpsg8-c32-g64k", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=64,
                                      moe_tp=1, dense_tp=64, lm_tp=64, global_cp_over_dp=True, kv_split=True,
                                      kv_split_from=65536, kv_split_rep_pages=2048, global_kv_dtype="fp8",
@@ -292,14 +234,12 @@ PRESETS: dict[str, LayoutConfig] = {
                                   moe_tp=1, dense_tp=64, lm_tp=64, global_cp_over_dp=True, kv_split=True,
                                   kv_split_from=4096, kv_split_rep_pages=24, global_kv_dtype="fp8",
                                   notes="FP8 global KV, gated split, truncated check"),
-    # the same with a 4096-token gate and 24 replicated pages (of 47) per rank: the truncated device check (cp_check)
     "v1cpsg-c32-t": LayoutConfig(name="v1cpsg-c32-t", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=64,
                                  moe_tp=1, dense_tp=64, lm_tp=64, global_cp_over_dp=True, kv_split=True,
                                  kv_split_from=4096, kv_split_rep_pages=24, notes="gated split, truncated check"),
-    # truncated-engine bring-up (v0 ops: attn_dp 1; everything else over the whole world)
+    # Small bring-up / CPU test presets
     "bringup8": LayoutConfig(name="bringup8", replicas=1, attn_tp=8, attn_dp=1, moe_ep=8, dense_tp=8, lm_tp=8, cores=8),
     "bringup4": LayoutConfig(name="bringup4", replicas=1, attn_tp=4, attn_dp=1, moe_ep=4, dense_tp=4, lm_tp=4, cores=4),
-    # CPU stub / tests: 4 "cores"
     "stub4": LayoutConfig(name="stub4", replicas=1, attn_tp=2, attn_cp=1, attn_dp=2, moe_ep=4, moe_tp=1, dense_tp=2,
                           lm_tp=2, cores=4, notes="CPU stub"),
 }

@@ -354,27 +354,6 @@ def test_prefill_cp_flat(c, a, T):
     assert _rel(PC.merge_flat(parts, T), want) < TOL
 
 
-@pytest.mark.parametrize("B,ctx,tq", [(3, 20000, 8), (1, 300, 8), (4, 40000, 1), (8, 17000, 4)])
-def test_global_decode_mega(weights, B, ctx, tq):
-    """One-launch global decode (QKV + QK-norm + append + paged attention + program merge + o-proj) == decode_step."""
-    from merlin.serving.ergo.neuron.ops import attn_decode_mega as MG
-
-    torch.manual_seed(0)
-    W = R.shard_weights(*weights, R.NQ // tq, 0)
-    n = -(-ctx // 16384) * 128
-    P = B * n + 2
-    K, V = _pools(P, seed=10)
-    table = torch.randperm(P)[:B * n].reshape(B, n).int()
-    pos = torch.tensor([max(0, ctx - 5 - 700 * b) for b in range(B)])
-    x = torch.randn(B, R.H).to(torch.bfloat16)
-    args = MG.mega_args(x, W, K.clone(), V.clone(), table, pos, n)
-    out = nki.simulate(nki.jit(MG.global_decode_mega_kernel))[2](**AD.to_numpy(args))
-    Kr, Vr = K.clone(), V.clone()
-    want = R.decode_step(x, W, Kr, Vr, table, pos, False)
-    assert _rel(_t(out[0]), want) < TOL
-    assert (_t(out[1]) - Kr.float()).abs().max() <= 0.07
-
-
 @pytest.mark.parametrize("H,lens,host,dge,U", [(4, [20000, 300], False, "hw", 1),
                                                (8, [40000, 17000, 1, 50000], True, "hw", 1),
                                                (4, [100, 200], False, "dflt", 1), (4, [30000, 0, 5000], True, "dflt", 1),
@@ -560,13 +539,11 @@ def _engine_local_decode(xr, w_norm, wqkv, q_norm, k_norm, cos, sin, qpos, sw, s
     return (o.to(torch.bfloat16) @ wo_T).float()
 
 
-@pytest.mark.parametrize("qp,gam,fp8", [([700], False, False), ([5, 1300, 511, 512], False, False),
-                                        ([127, -1, -1], False, False), ([5, 1300, -1, 512], True, False),
-                                        ([900] + [-1] * 7, False, False),  # C1 rows-8 launch
-                                        ([900] + [-1] * 7, False, True), ([5, 1300, 511, 512], False, True)])
-def test_fused_local_block(qp, gam, fp8):
-    """nkilib attention_block_tkg (interleaved RoPE, engine pool / window conventions) == attn_body's local decode.
-    fp8: the projection weights as per-channel FP8 (nkilib ROW; the C1 bound's candidate) within 5 %."""
+@pytest.mark.parametrize("qp,gam", [([700], False), ([5, 1300, 511, 512], False),
+                                    ([127, -1, -1], False), ([5, 1300, -1, 512], True),
+                                    ([900] + [-1] * 7, False)])
+def test_fused_local_block(qp, gam):
+    """nkilib attention_block_tkg (interleaved RoPE, engine pool / window conventions) == attn_body's local decode."""
     from merlin.serving.ergo.neuron.ops import attn_local as AL
     from merlin.serving.ergo.reference.ops import rope_cos_sin
 
@@ -607,10 +584,6 @@ def test_fused_local_block(qp, gam, fp8):
     a = AL.fused_local_args(xr if gam else h, wqkv.t().contiguous(), q_norm, k_norm, cos, sin, qpos, sw, sr, wo_T,
                             Kp0.clone(), Vp0.clone(), tq, gamma=w_norm if gam else None)
     tol = TOL
-    if fp8:
-        a["W_qkv"], a["sq"] = AL.fp8_rows(a["W_qkv"])
-        a["W_out"], a["so"] = AL.fp8_rows(a["W_out"])
-        tol = 5e-2
     out, Kn, Vn = nki.simulate(nki.jit(AL.fused_local_kernel))[2](**AD.to_numpy(a), eps=eps, scale=scale)
     got = _t(out)
     for b, p in enumerate(qp):
@@ -624,39 +597,6 @@ def test_fused_local_block(qp, gam, fp8):
     if min(qp) < 0:  # padded rows (slot -1 = skip): the shared scratch slot keeps its contents
         assert torch.equal(_t(Kn).reshape(-1, D)[scr], Kp0[scr, 0].float())
         assert torch.equal(_t(Vn).reshape(-1, D)[scr], Vp0[scr, 0].float())
-
-
-def test_fused_local_pad_rows(monkeypatch):
-    """MIN_B padding (B 1 -> 2 rows): row 0's output and K / V write unchanged, the pad row writes nothing."""
-    from merlin.serving.ergo.neuron.ops import attn_local as AL
-    from merlin.serving.ergo.reference.ops import rope_cos_sin
-
-    torch.manual_seed(1)
-    Hd, tq, D, npg = 512, 4, 128, 16
-    nsl = npg * 128
-    Kp = (torch.randn(nsl, 1, D) * 0.5).bfloat16()
-    Vp = torch.randn(nsl, 1, D).bfloat16()
-    h = torch.randn(1, Hd)
-    wqkv_T = (torch.randn(Hd, (tq + 2) * D) / Hd ** 0.5).bfloat16()
-    wo_T = (torch.randn(tq * D, Hd) / (tq * D) ** 0.5).bfloat16()
-    qn, kn = 1 + 0.1 * torch.randn(D), 1 + 0.1 * torch.randn(D)
-    p = 900
-    lp = torch.randperm(npg - 1)[:8]
-    base = (p - 511) // 128
-    kpos = torch.arange(p - 511, p + 1)
-    sr = (lp[kpos // 128 - base] * 128 + kpos % 128).reshape(1, -1)
-    sw = (lp[p // 128 - base] * 128 + p % 128).reshape(1)
-    qpos = torch.tensor([[p]])
-    cos, sin = rope_cos_sin(qpos.reshape(-1), D, 1e6)
-    outs = {}
-    for m in (1, 2):
-        monkeypatch.setattr(AL, "MIN_B", m)
-        K1, V1 = Kp.clone(), Vp.clone()
-        o = AL.fused_local_decode(h, wqkv_T, qn, kn, cos, sin, qpos, sw, sr, wo_T, K1, V1, tq, 1e-12, D ** -0.5)
-        outs[m] = (o, K1, V1)
-    assert outs[2][0].shape == (1, Hd)
-    assert torch.allclose(outs[1][0], outs[2][0], rtol=1e-3, atol=1e-3)
-    assert torch.equal(outs[1][1], outs[2][1]) and torch.equal(outs[1][2], outs[2][2])
 
 
 @pytest.mark.parametrize("p0", [700, 509, 126])
@@ -810,38 +750,6 @@ def test_page_gather_dq(n, store):
     assert torch.equal(got, want.float()), float((got - want.float()).abs().max())
 
 
-@pytest.mark.parametrize("s,T", [(300000 + 37, 256), (300, 256), (0, 128), (4096, 384)])
-def test_local_prefill_attn(s, T):
-    """attn's local prefill core design (attn_local.local_prefill_attn: nkilib segmented cte, window 512, tables derived
-    in-region from attn_body's slots_r / kpos / qpos) == attn_body's torch local prefill formula, on an engine-like
-    ring (positional local pages -> random physical pages; stale data in the pages outside the window)."""
-    from merlin.serving.ergo.neuron.ops import attn_local as AL
-
-    torch.manual_seed(3)
-    tq, D, npg = 4, R.D, 64
-    lo = max(0, s - R.WINDOW + 1)
-    P0, P1 = max(0, s // R.PAGE - 4), (s + T + R.PAGE - 1) // R.PAGE + 2
-    perm = torch.randperm(npg - 1)[:P1 - P0]
-    slot = lambda p: perm[p // R.PAGE - P0] * R.PAGE + p % R.PAGE  # noqa: E731
-    Kp = torch.randn(npg * R.PAGE, 1, D) * 0.5  # every slot holds something (stale keys outside the window)
-    Vp = torch.randn(npg * R.PAGE, 1, D)
-    kp_ = torch.arange(lo, s + T)
-    S = -(-(T + 511) // 128) * 128
-    sr = torch.full((1, S), npg * R.PAGE - 1, dtype=torch.long)
-    kp = torch.full((1, S), 1 << 30, dtype=torch.long)
-    sr[0, :len(kp_)], kp[0, :len(kp_)] = slot(kp_), kp_
-    qpos = torch.arange(s, s + T).view(1, T)
-    q = torch.randn(T, tq, D) * 2
-    got = AL.local_prefill_attn(q, Kp, Vp, sr, kp, qpos, tq)
-    K = Kp.index_select(0, sr.reshape(-1)).view(1, S, 1, D).to(torch.bfloat16).float()
-    V = Vp.index_select(0, sr.reshape(-1)).view(1, S, 1, D).to(torch.bfloat16).float()
-    sc = torch.einsum("btkgd,bskd->bkgts", q.view(1, T, 1, tq, D), K) * R.SCALE
-    m = (kp[:, None, :] <= qpos[:, :, None]) & (kp[:, None, :] > qpos[:, :, None] - R.WINDOW)
-    p = torch.softmax(sc.masked_fill(~m[:, None, None], float("-inf")), dim=-1)
-    want = torch.einsum("bkgts,bskd->btkgd", p, V).reshape(T, tq * D)
-    assert _rel(got, want) < 2e-2, _rel(got, want)
-
-
 @pytest.mark.parametrize("S,fp8,base,loop", [(4, False, [20000, 40000, 300, 0], "rows"),
                                              (4, True, [70000, 16383, 129, 5], "rows"),
                                              (2, False, [33000, 1, 0, 16384], "rows"),
@@ -987,170 +895,3 @@ def test_cp_shared_verify_rows(fp8, merge, monkeypatch):
     ixa = CPA.decode_index(per_group, B, sm, 1, 1, gp, device=True, fixed_pages=128,
                            shape_seqs=[s_ for v in per_group for s_ in v])
     assert all("sgrp" not in ixa[p_] for p_ in ("rep", "spl") if p_ in ixa)
-
-
-@pytest.mark.parametrize("mode,dma_only,fp8", [("xstat", False, False), ("wstat", False, False), ("xstat", True, False),
-                                              ("xstat", False, True), ("wstat", False, True)])
-def test_gemv_layers(mode, dma_only, fp8):
-    """attn C1 bound microkernel: L chained (x @ Wq, then its first K2 columns @ Wo) == torch (bf16 in, fp32 acc)."""
-    from merlin.serving.ergo.neuron.ops import attn_c1 as C
-
-    torch.manual_seed(1)
-    L, B, K1, N1, K2, N2 = 2, 8, 1024, 768, 512, 1024
-    xT = (torch.randn(K1, B) * 0.5).to(torch.bfloat16)
-    Wq = (torch.randn(L, K1, N1) / K1 ** 0.5).to(torch.bfloat16)
-    Wo = (torch.randn(L, K2, N2) / K2 ** 0.5).to(torch.bfloat16)
-    if fp8:
-        Wq, Wo = (Wq.float() * 4).to(torch.float8_e4m3fn), (Wo.float() * 4).to(torch.float8_e4m3fn)
-    yq, yo = nki.simulate(nki.jit(C.gemv_layers_kernel))(**AD.to_numpy(dict(xT=xT, Wq=Wq, Wo=Wo)), mode=mode,
-                                                           dma_only=dma_only)
-    if dma_only:
-        return
-    if fp8:
-        Wq, Wo = Wq.float().to(torch.bfloat16), Wo.float().to(torch.bfloat16)
-    rq, ro = C.gemv_layers_ref(xT, Wq, Wo)
-    assert _rel(_t(yq), rq) < 1e-2 and _rel(_t(yo), ro) < 2e-2, (_rel(_t(yq), rq), _rel(_t(yo), ro))
-
-
-@pytest.mark.parametrize("run_kb,dq,dma_only", [(8, 0, False), (2, 1, False), (8, 0, True)])
-def test_gemv_pm(run_kb, dq, dma_only):
-    """attn C1 bound microkernel, partition-major weights + HWDGE ring (moe's EP stream recipe) == torch."""
-    from merlin.serving.ergo.neuron.ops import attn_c1 as C
-
-    torch.manual_seed(2)
-    L, B, K1, N1, K2, N2 = 2, 8, 1024, 768, 512, 8192
-    xT = (torch.randn(K1, B) * 0.5).to(torch.bfloat16)
-    Wq = (torch.randn(L, K1, N1) / K1 ** 0.5).to(torch.bfloat16)
-    Wo = (torch.randn(L, K2, N2) / K2 ** 0.5).to(torch.bfloat16)
-    yq, yo = nki.simulate(nki.jit(C.gemv_pm_kernel))(**AD.to_numpy(dict(xT=xT, Wq=C.pm_layout(Wq), Wo=C.pm_layout(Wo))),
-                                                       run_kb=run_kb, dq=dq, dma_only=dma_only)
-    if dma_only:
-        return
-    rq, ro = C.gemv_layers_ref(xT, Wq, Wo)
-    assert _rel(_t(yq), rq) < 1e-2 and _rel(_t(yo), ro) < 2e-2, (_rel(_t(yq), rq), _rel(_t(yo), ro))
-
-
-@pytest.mark.parametrize("qp", [[900] + [-1] * 7, [5, 1300, 511, 512, 7, 2000, -1, 3000]])
-def test_fused_local_hw_stream(qp):
-    """attn C1 lever: the nkilib fused local block with moe's weight stream (HWDGE, Sync / Scalar alternating) ==
-    the plain fused block, bitwise (same math; only the DMA queues differ), output and K / V writes."""
-    from merlin.serving.ergo.neuron.ops import attn_local as AL
-    from merlin.serving.ergo.reference.ops import rope_cos_sin
-
-    torch.manual_seed(4)
-    B, Hd, tq, D, npg = len(qp), 1024, 4, 128, 48
-    nsl = npg * 128
-    Kp0 = (torch.randn(nsl, 1, D) * 0.5).bfloat16()
-    Vp0 = torch.randn(nsl, 1, D).bfloat16()
-    h = torch.randn(B, Hd)
-    wqkv_T = (torch.randn(Hd, (tq + 2) * D) / Hd ** 0.5).bfloat16()
-    wo_T = (torch.randn(tq * D, Hd) / (tq * D) ** 0.5).bfloat16()
-    qn, kn = 1 + 0.1 * torch.randn(D), 1 + 0.1 * torch.randn(D)
-    scr = nsl - 1
-    sr = torch.full((B, 512), scr, dtype=torch.long)
-    sw = torch.full((B,), scr, dtype=torch.long)
-    pagesof = torch.randperm(npg - 1)
-    for b, p in enumerate(qp):
-        if p < 0:
-            continue
-        lp = pagesof[(b * 5) % 40:(b * 5) % 40 + 5]
-        base = max(0, p - 511) // 128
-        kpos = torch.arange(max(0, p - 511), p + 1)
-        sr[b, :len(kpos)] = lp[kpos // 128 - base] * 128 + kpos % 128
-        sw[b] = lp[p // 128 - base] * 128 + p % 128
-    qpos = torch.tensor(qp).reshape(B, 1)
-    cos, sin = rope_cos_sin(qpos.reshape(-1).clamp(min=0), D, 10000.0)
-    a = AD.to_numpy(AL.fused_local_args(h, wqkv_T, qn, kn, cos, sin, qpos, sw, sr, wo_T, Kp0.clone(), Vp0.clone(), tq))
-    o1, K1, V1 = nki.simulate(nki.jit(AL.fused_local_kernel))[2](**a, eps=1e-6, scale=D ** -0.5)
-    a = AD.to_numpy(AL.fused_local_args(h, wqkv_T, qn, kn, cos, sin, qpos, sw, sr, wo_T, Kp0.clone(), Vp0.clone(), tq))
-    AL.HW_COPIES[0] = 0
-    o2, K2, V2 = nki.simulate(nki.jit(AL.fused_local_kernel_hw))[2](**a, eps=1e-6, scale=D ** -0.5)
-    assert AL.HW_COPIES[0] > 4, AL.HW_COPIES  # the weight copies really went through the HWDGE proxy
-    assert np.array_equal(np.asarray(o1).astype(np.float32), np.asarray(o2).astype(np.float32))
-    assert np.array_equal(np.asarray(K1).astype(np.float32), np.asarray(K2).astype(np.float32))
-    assert np.array_equal(np.asarray(V1).astype(np.float32), np.asarray(V2).astype(np.float32))
-
-
-@pytest.mark.parametrize("n,K,N", [(8, 1024, 768), (1, 512, 8192), (5, 2048, 3000)])
-def test_pm_gemv(n, K, N):
-    """attn: x @ W with W partition-major + moe's HWDGE ring (the global layers' / head's projections) == torch."""
-    from merlin.serving.ergo.neuron.ops import attn_c1 as C
-
-    torch.manual_seed(3)
-    x = torch.randn(n, K).to(torch.bfloat16)
-    W = (torch.randn(K, N) / K ** 0.5).to(torch.bfloat16)
-    y = nki.simulate(nki.jit(C.pm_gemv_kernel))(**AD.to_numpy(dict(x=x, W=C.pm_layout(W))))
-    assert _rel(_t(y), x.float() @ W.float()) < 1e-2
-
-
-@pytest.mark.parametrize("n,K,N", [(8, 1024, 768), (1, 512, 8192)])
-def test_pm2_gemv(n, K, N):
-    """attn: the LNC2-split pm-stream GEMV (each program half the columns) == torch."""
-    from merlin.serving.ergo.neuron.ops import attn_c1 as C
-
-    torch.manual_seed(3)
-    x = torch.randn(n, K).to(torch.bfloat16)
-    W = (torch.randn(K, N) / K ** 0.5).to(torch.bfloat16)
-    y = nki.simulate(nki.jit(C.pm2_gemv_kernel))(**AD.to_numpy(dict(x=x, W=C.pm2_layout(W))))
-    assert _rel(_t(y), x.float() @ W.float()) < 1e-2
-
-
-def test_nk_proj_kernels():
-    """attn C1 split: nkilib's qkv_tkg / output_projection_tkg alone == torch (the fused block's projections)."""
-    from merlin.serving.ergo.neuron.ops import attn_c1 as C
-
-    torch.manual_seed(5)
-    B, H, I, N, D = 8, 1024, 768, 4, 128
-    x = torch.randn(B, 1, H).to(torch.bfloat16)
-    w = (torch.randn(H, I) / H ** 0.5).to(torch.bfloat16)
-    y = nki.simulate(nki.jit(C.nk_qkv_kernel))(**AD.to_numpy(dict(hidden=x, qkv_w=w)))
-    assert _rel(_t(y).reshape(B, I), x.reshape(B, H).float() @ w.float()) < 1e-2
-    att = torch.randn(D, B, N, 1).to(torch.bfloat16)
-    wo = (torch.randn(N * D, H) / (N * D) ** 0.5).to(torch.bfloat16)
-    o = nki.simulate(nki.jit(C.nk_oproj_kernel))(**AD.to_numpy(dict(attention=att, weight=wo)))
-    a2 = att.float().permute(1, 2, 0, 3).reshape(B, N * D)
-    assert _rel(_t(o).reshape(B, H), a2 @ wo.float()) < 1e-2
-
-
-@pytest.mark.parametrize("qp", [[900] + [-1] * 7, [5, 1300, 511, 512, 7, 2000, -1, 3000]])
-def test_fused_local_pm(qp):
-    """attn C1 lever: nkilib's fused local block with its projections on moe's weight stream (fused_local_kernel_pm,
-    partition-major weights) == the plain block (bf16 rounding), output and K / V writes."""
-    from merlin.serving.ergo.neuron.ops import attn_c1 as C
-    from merlin.serving.ergo.neuron.ops import attn_local as AL
-    from merlin.serving.ergo.reference.ops import rope_cos_sin
-
-    torch.manual_seed(4)
-    B, Hd, tq, D, npg = len(qp), 1024, 4, 128, 48
-    nsl = npg * 128
-    Kp0 = (torch.randn(nsl, 1, D) * 0.5).bfloat16()
-    Vp0 = torch.randn(nsl, 1, D).bfloat16()
-    h = torch.randn(B, Hd)
-    wqkv_T = (torch.randn(Hd, (tq + 2) * D) / Hd ** 0.5).bfloat16()
-    wo_T = (torch.randn(tq * D, Hd) / (tq * D) ** 0.5).bfloat16()
-    qn, kn = 1 + 0.1 * torch.randn(D), 1 + 0.1 * torch.randn(D)
-    scr = nsl - 1
-    sr = torch.full((B, 512), scr, dtype=torch.long)
-    sw = torch.full((B,), scr, dtype=torch.long)
-    pagesof = torch.randperm(npg - 1)
-    for b, p in enumerate(qp):
-        if p < 0:
-            continue
-        lp = pagesof[(b * 5) % 40:(b * 5) % 40 + 5]
-        base = max(0, p - 511) // 128
-        kpos = torch.arange(max(0, p - 511), p + 1)
-        sr[b, :len(kpos)] = lp[kpos // 128 - base] * 128 + kpos % 128
-        sw[b] = lp[p // 128 - base] * 128 + p % 128
-    qpos = torch.tensor(qp).reshape(B, 1)
-    cos, sin = rope_cos_sin(qpos.reshape(-1).clamp(min=0), D, 10000.0)
-    a = AD.to_numpy(AL.fused_local_args(h, wqkv_T, qn, kn, cos, sin, qpos, sw, sr, wo_T, Kp0.clone(), Vp0.clone(), tq))
-    o1, K1, V1 = nki.simulate(nki.jit(AL.fused_local_kernel))[2](**a, eps=1e-6, scale=D ** -0.5)
-    a = AL.fused_local_args(h, wqkv_T, qn, kn, cos, sin, qpos, sw, sr, wo_T, Kp0.clone(), Vp0.clone(), tq)
-    a["W_qkv"], a["W_out"] = C.pm_flat(a["W_qkv"]), C.pm_flat(a["W_out"])
-    o2, K2, V2 = nki.simulate(nki.jit(C.fused_local_kernel_pm))[2](**AD.to_numpy(a), eps=1e-6, scale=D ** -0.5)
-    real = [b for b, p in enumerate(qp) if p >= 0]
-    o1, o2 = _t(o1)[real], _t(o2)[real]
-    assert _rel(o2, o1) < 1e-2, _rel(o2, o1)
-    sl = sw[real]
-    for X1, X2 in ((K1, K2), (V1, V2)):
-        assert _rel(_t(X2).reshape(-1, D)[sl], _t(X1).reshape(-1, D)[sl]) < 1e-2

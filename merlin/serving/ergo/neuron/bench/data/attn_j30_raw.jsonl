@@ -1,6 +1,0 @@
-{"op": "dma_probe", "form": "gather_rows", "N": 512, "MB": 16.777216, "compile_s": 4.9, "device_ms": 0.055152, "p90_ms": 0.055785, "n_launch": 1, "min_ms": 0.054421, "ok": true, "core": "0", "wall_s": 19.5}
-{"op": "dma_probe", "form": "gather_rows", "N": 2048, "MB": 67.108864, "compile_s": 2.1, "device_ms": 0.1277595, "p90_ms": 0.128347, "n_launch": 1, "min_ms": 0.127167, "ok": true, "core": "0", "wall_s": 4.8}
-{"op": "dma_probe", "form": "page_hw", "N": 512, "MB": 16.777216, "compile_s": 2.3, "device_ms": 0.2149605, "p90_ms": 0.216616, "n_launch": 1, "min_ms": 0.212911, "ok": true, "core": "0", "wall_s": 4.7}
-{"op": "dma_probe", "form": "page_hw", "N": 2048, "MB": 67.108864, "compile_s": 3.6, "device_ms": 0.7881285, "p90_ms": 0.789234, "n_launch": 1, "min_ms": 0.784783, "ok": true, "core": "0", "wall_s": 5.9}
-{"op": "dma_probe", "form": "token_rows", "N": 512, "MB": 16.777216, "compile_s": 3.2, "device_ms": 0.22650900000000002, "p90_ms": 0.227619, "n_launch": 1, "min_ms": 0.223385, "ok": true, "core": "0", "wall_s": 5.6}
-{"op": "dma_probe", "form": "token_rows", "N": 2048, "MB": 67.108864, "compile_s": 3.3, "device_ms": 0.8291325, "p90_ms": 0.830519, "n_launch": 1, "min_ms": 0.827125, "ok": true, "core": "0", "wall_s": 5.9}

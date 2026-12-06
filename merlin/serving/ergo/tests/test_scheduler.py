@@ -152,45 +152,32 @@ def _env(name):
     return dict(item.split("=", 1) for item in filter(None, S.get(name).env.split(";")))
 
 
-def test_device_profile_env_avoids_nan_moe_paths():
-    """C1 and C32 run moe's defaults as gated (C1 j333, C32 j338): the wide decode epilogue and deterministic nki2
-    prefill, with bf16 planes opted in; neither uses the scratch output; C32 has no 1-row decode bucket (j314); the
-    env strings parse as k=v items the frontend applies."""
+def test_device_profiles_env_and_options():
+    """C1 and C32 parse cleanly and carry their best-path engine options and env vars."""
     for name in ("C1", "C32"):
         env = _env(name)
-        assert env["ERGO_MOE_SCRATCH_OUT"] == "0", name
-        assert env.get("ERGO_MOE_PREFILL_DET", "1") == "1", name  # batch-independent prefill (moe f878c5d default)
-        assert env["ERGO_MOE_PLANES_BF16"] == "1" and env.get("ERGO_MOE_WIDE_FIN", "1") == "1", name
+        assert env["ERGO_MOE_ONE_COPY"] == "1", name
         rows = [int(x) for x in env["ERGO_DECODE_ROWS"].split(",")]
         assert rows == sorted(rows), name
+        opts = dict(o.split("=", 1) for o in S.get(name).engine_options.split(";"))
+        assert opts["local_attn"] == "fused" and opts["moe_decode"] == "nki" and opts["moe_prefill"] == "nki2", name
     assert min(int(x) for x in _env("C32")["ERGO_DECODE_ROWS"].split(",")) >= 8
 
 
-def test_c1_profile_j322_config():
-    """C1 = the j322-gated config: fused local attention, MoE at 1 row per group, attention launches at 8 rows,
-    precomputed residual gates."""
-    p = S.get("C1")
-    opts = dict(o.split("=", 1) for o in p.engine_options.split(";"))
-    assert opts["local_attn"] == "fused" and opts["block"] == "16" and opts["moe_decode"] == "nki"
-    env = _env("C1")
-    assert env["ERGO_DECODE_ROWS"].split(",")[0] == "1" and env["ERGO_DECODE_ATTN_ROWS"].split(",")[0] == "8"
-    assert env["ERGO_GATE_PRE"] == "1"
-    assert "local_attn" not in S.get("C32").engine_options  # C32 measured neutral with fused (j322)
+def test_c1_and_c32_profile_config():
+    """C1 uses block=16, step pipelining, precomputed gates, and pipelined DSPARK; C32 uses block=1, FP8 KV."""
+    p1 = S.get("C1")
+    o1 = dict(o.split("=", 1) for o in p1.engine_options.split(";"))
+    assert o1["block"] == "16" and o1["local_attn"] == "fused"
+    e1 = _env("C1")
+    assert e1["ERGO_DECODE_ROWS"].split(",")[0] == "1" and e1["ERGO_DECODE_ATTN_ROWS"].split(",")[0] == "8"
+    assert e1["ERGO_GATE_PRE"] == "1" and e1["ERGO_PIPELINE"] == "1"
+    assert p1.dspark_n == 3 and e1["ERGO_DSPARK_WINDOW"] == "32768" and e1["ERGO_DSPARK_AHEAD"] == "1"
 
-
-def test_c1_pipelined_c32_not():
-    """Step pipelining: on in C1 (j326: fr gate A 0 / B 4, B1 decode p50 40.0 ms vs 49), off in C32 until batched
-    pipelining is gated."""
-    assert _env("C1")["ERGO_PIPELINE"] == "1"
-    assert _env("C32").get("ERGO_PIPELINE", "0") == "0"
-
-
-def test_c1_dspark_c32_not():
-    """j352: C1 runs DSPARK speculative decoding (dspark_n=3) with ERGO_MOE_CTILE=2; C32 has no dspark."""
-    assert S.get("C1").dspark_n == 3 and _env("C1")["ERGO_MOE_CTILE"] == "2"
-    assert _env("C1")["ERGO_DSPARK_WINDOW"] == "32768"  # the trained drafter window, gated in j356
-    assert _env("C1")["ERGO_DSPARK_AHEAD"] == "1"  # pipelined DSPARK verify, gated in j363
-    assert S.get("C32").dspark_n == 0
+    p32 = S.get("C32")
+    o32 = dict(o.split("=", 1) for o in p32.engine_options.split(";"))
+    assert o32["block"] == "1" and o32["local_attn"] == "fused"
+    assert _env("C32").get("ERGO_PIPELINE", "0") == "0" and p32.dspark_n == 0
 
 
 def test_c32_dspark_batch_row_buckets(monkeypatch):
@@ -336,25 +323,6 @@ def test_admit_dedup_waits_for_the_inflight_prefill():
         assert (sched.stats.get("admit_dedup_waits", 0) > 0) == dedup
 
 
-def test_eviction_order_knobs():
-    """dev_evict / host_evict: which cached prefix survives pressure - LRU (default) keeps the newest turn, MRU the
-    oldest; outputs stay exact either way."""
-    a, b, c = (prompts(1, seed=s, lo=1500, hi=1501)[0] for s in (51, 52, 53))
-    for dev in ("lru", "mru"):
-        prof = replace(S.PROFILES["STUB"], global_pages=28, local_pages=64, max_seqs=1, prefill_chunk=512,
-                       host_pages=0, dev_evict=dev)
-        sched, runner = mk(prof, groups=1)
-        for rid, p in enumerate((a, b)):   # a, then b cached (22 full pages of 27)
-            sched.add(rid, p, 1, True)
-            run(sched, runner)
-        sched.add(2, c, 1, True)           # needs 12 more pages: evicts part of a (lru) or of b (mru)
-        run(sched, runner)
-        kv = sched.kv[0]
-        da = kv.lookup(chain_hashes(a, len(a) // 128, None), a, len(a) - 1).depth
-        db = kv.lookup(chain_hashes(b, len(b) // 128, None), b, len(b) - 1).depth
-        assert (db > da) == (dev == "lru"), (dev, da, db)
-
-
 def test_admit_age_bounds_starvation():
     """admit_age_s: a cold request waiting longer than admit_age_s goes ahead of younger cached ones under
     admit_hit_first (default 0: hit order only)."""
@@ -476,28 +444,3 @@ def test_prefill_seqs_per_group_caps_pieces():
                 outs.setdefault(rid, []).append(tok)
         assert outs == {rid: expected(p, 5) for rid, p in enumerate(ps)}
         assert (multi > 0) if cap == 0 else (multi == 0), (cap, multi)
-
-
-def test_host_write_through():
-    """host_write_through: prompt pages are copied to the host tier when cached, so evictions need no device-to-host
-    copy; multi-turn outputs stay bitwise exact (the stub reads every host fill back) and reuse matches."""
-    res = {}
-    for wt in (False, True):
-        prof = replace(S.PROFILES["STUB_SMALL"], max_context=16384, global_pages=40, host_write_through=wt)
-        sched, runner = mk(prof, groups=1)
-        rng = random.Random(11)
-        sessions = [[rng.randrange(3, 30000) for _ in range(1200 + 300 * i)] for i in range(4)]
-        outs, rid, evict_spills = [], 0, 0
-        for turn in range(3):
-            for i in range(4):
-                p = sessions[i]
-                sched.add(rid, p, 4, True)
-                r = run(sched, runner)
-                assert r["outs"][rid] == expected(p, 4), (wt, turn, i)
-                outs.append(r["outs"][rid])
-                sessions[i] = p + r["outs"][rid] + [rng.randrange(3, 30000) for _ in range(150)]
-                rid += 1
-        st = sched.state()["kv"][0]
-        res[wt] = (outs, st)
-    assert res[True][0] == res[False][0]
-    assert res[True][1].get("wt_spills", 0) > 0 and res[True][1]["fills"] > 0, res[True][1]

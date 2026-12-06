@@ -1,8 +1,0 @@
-{"op": "local_layers", "tq": 4, "B": 1, "impl": "torch", "N": 8, "layers": 8, "compile_s": 12.5, "device_ms": 2.811209, "p90_ms": 2.840134, "n_launch": 1, "min_ms": 2.788228, "ok": true, "core": "0", "wall_s": 23.2}
-{"op": "local_layers", "tq": 4, "B": 1, "impl": "fused", "N": 8, "layers": 8, "compile_s": 5.4, "device_ms": 3.0392225, "p90_ms": 3.04479, "n_launch": 1, "min_ms": 3.029702, "ok": true, "core": "0", "wall_s": 11.2}
-{"op": "local_layers", "tq": 4, "B": 1, "impl": "fused_h", "N": 8, "layers": 8, "compile_s": 4.5, "device_ms": 3.0523465, "p90_ms": 3.057728, "n_launch": 1, "min_ms": 3.04098, "ok": true, "core": "0", "wall_s": 5.3}
-{"op": "local_layers", "tq": 4, "B": 1, "impl": "fusedn", "N": 8, "layers": 8, "compile_s": 4.1, "device_ms": 3.0337555, "p90_ms": 3.039722, "n_launch": 1, "min_ms": 3.024643, "ok": true, "core": "0", "wall_s": 5.0}
-{"op": "local_layers", "tq": 4, "B": 8, "impl": "torch", "N": 8, "layers": 8, "compile_s": 18.0, "device_ms": 19.474937500000003, "p90_ms": 19.75794, "n_launch": 1, "min_ms": 18.541399, "ok": true, "core": "0", "wall_s": 18.9}
-{"op": "local_layers", "tq": 4, "B": 8, "impl": "fused", "N": 8, "layers": 8, "compile_s": 5.6, "device_ms": 1.061852, "p90_ms": 1.065244, "n_launch": 1, "min_ms": 1.059196, "ok": true, "core": "0", "wall_s": 6.4}
-{"op": "local_layers", "tq": 4, "B": 8, "impl": "fused_h", "N": 8, "layers": 8, "compile_s": 5.1, "device_ms": 1.063904, "p90_ms": 1.066383, "n_launch": 1, "min_ms": 1.057375, "ok": true, "core": "0", "wall_s": 6.0}
-{"op": "local_layers", "tq": 4, "B": 8, "impl": "fusedn", "N": 8, "layers": 8, "compile_s": 4.5, "device_ms": 1.048784, "p90_ms": 1.055032, "n_launch": 1, "min_ms": 1.039374, "ok": true, "core": "0", "wall_s": 5.2}

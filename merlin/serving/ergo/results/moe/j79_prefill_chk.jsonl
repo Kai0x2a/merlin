@@ -1,3 +1,0 @@
-{"kernel": "moe_ep_prefill", "T": 2048, "core": "8", "routes": 242, "items": 4, "first_call_s_r1": 4.2, "rel_err": 0.00015720697410870343, "norms": [1043.7191162109375, 1043.719482421875], "n_diff_elems": 4713, "pipelined_ms_r1": 0.9551288094371557, "latency_ms_r1": 1.4192620292305946}
-{"kernel": "route_owner_sum", "T": 256, "rel_err": 0.0, "pipelined_ms": 0.210105802398175, "latency_ms": 0.28716051019728184}
-{"kernel": "route_owner_sum", "T": 2048, "rel_err": 0.0, "pipelined_ms": 0.9520993917249143, "latency_ms": 1.3730754726566374}

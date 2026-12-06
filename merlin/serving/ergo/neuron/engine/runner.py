@@ -87,14 +87,7 @@ class NeuronRunner(ModelRunner):
         import torch.distributed as dist
 
         t0 = time.time()
-        if os.environ.get("ERGO_STEP_DELTA", "0") == "1":  # delta StepBatch (INTERFACES "Step broadcast"); off until device-checked
-            if not hasattr(self, "_codec"):
-                from .batch import DeltaCodec
-                self._codec = DeltaCodec()
-            every = int(os.environ.get("ERGO_STEP_FULL_EVERY", "0") or 0)
-            msg = ("delta", self._codec.encode(batch, full=bool(every) and batch.step % every == 0), pipelined)
-        else:
-            msg = ("step", batch, pipelined)
+        msg = ("step", batch, pipelined)
         t1 = time.time()
         dist.broadcast_object_list([msg], src=0)
         t2 = time.time()
@@ -243,7 +236,14 @@ def _rank_setup(rank: int, cores: list, port: int, prof, layout: LayoutConfig):
     return build_rank_engine(rank, layout, prof, torch.device("neuron:0"))
 
 
-SHARDS_FOR = {"v1lite-c32": "v1-c32", "v1cp-c32": "v1-c32", "v1cps-c32": "v1-c32", "v1cpsg-c32": "v1-c32", "v1cpsg-c32-t": "v1-c32", "v1cpsg8-c32": "v1-c32", "v1cpsg8-c32-g64k": "v1-c32", "v1cpsg8-c32-t": "v1-c32"}  # layouts that read another layout's shard directory (same slices)
+SHARDS_FOR = {
+    "v1cp-c32": "v1-c32",
+    "v1cpsg-c32": "v1-c32",
+    "v1cpsg-c32-t": "v1-c32",
+    "v1cpsg8-c32": "v1-c32",
+    "v1cpsg8-c32-g64k": "v1-c32",
+    "v1cpsg8-c32-t": "v1-c32",
+}
 
 
 def build_rank_engine(rank: int, layout: LayoutConfig, prof, device):
@@ -288,8 +288,6 @@ def _peer_main(rank: int, cores: list, port: int, prof, layout: LayoutConfig) ->
     import torch.distributed as dist
 
     eng, _ = _rank_setup(rank, cores, port, prof, layout)
-    from .batch import DeltaCodec
-    codec = DeltaCodec()
     last = None  # pipelining: the handle of this rank's previous async launch (feeds the next step's [FEED] rows)
     import time as _time
     ptrace = os.environ.get("ERGO_STEP_TRACE") if rank == 1 else None  # one peer's host sections: <trace>.r1
@@ -304,12 +302,11 @@ def _peer_main(rank: int, cores: list, port: int, prof, layout: LayoutConfig) ->
             eng.ops.set_option(obj[0][1], obj[0][2])
         elif obj[0][0] == "reset":
             eng.ops.reset()
-            codec.clear()
             last = None
         elif obj[0][0] == "warmup":
             _run_warmup(eng, obj[0][1], rank, layout, prof, None)
-        else:  # ("step", StepBatch | "delta", msg, pipelined)
-            b = codec.decode(obj[0][1]) if obj[0][0] == "delta" else obj[0][1]
+        else:  # ("step", StepBatch, pipelined)
+            b = obj[0][1]
             td = _time.time()
             if len(obj[0]) > 2 and obj[0][2]:
                 if b.feed and (last is None or last[0] != b.feed):

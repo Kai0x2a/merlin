@@ -285,7 +285,7 @@ def _bs_rank(rank, tp, dp, port, out_path, cp, pack, mode, switches):
     cfg, lay = _cfg(tp), _layout(tp, dp, cp)
     ops = NeuronOps(cfg, lay, rank, Synth(cfg, 3), GP + 1, 32, make_coll(lay, rank, cpu=True), torch.device("cpu"),
                     log=lambda *a: None, mm_dtype=torch.float32)
-    for k, v in dict(block=4, block_prefill=1, cp_fixed_pages=64, pack_idx=pack, **switches).items():
+    for k, v in dict(block=4, block_prefill=1, cp_fixed_pages=64, **switches).items():
         ops.set_option(k, v)
     g = lay.attn_coords(rank)[0]
     eng = ErgoEngine(cfg, lay, ops, {g: ops}, groups=[g])
@@ -332,11 +332,9 @@ def _bs_rank(rank, tp, dp, port, out_path, cp, pack, mode, switches):
     dist.barrier()
 
 
-@pytest.mark.parametrize("pack,switches", [(0, {}), (1, {}), (0, {"ship_cache": 1, "reuse_aout": 1})])
-def test_batched_decode_equals_solo(tmp_path, pack, switches):
-    """Batched decode (C32 layout CP4, SP prefill first, requests joining / finishing mid-way, row buckets padded to 8,
-    Br = Bt, cp_fixed_pages: the dyn path's CPU twin, block regions, decode crossing the local window / ring pages):
-    every request's tokens equal its solo decode at every step (lead: j242's alternating tier-A flips)."""
+def test_batched_decode_equals_solo(tmp_path):
+    """Batched decode (C32 layout CP4, SP prefill first, requests joining / finishing mid-way, block regions):
+    every request's tokens equal its solo decode at every step."""
     import torch.multiprocessing as mp
     res = {}
     for mode in ("batch", "solo"):
@@ -345,7 +343,7 @@ def test_batched_decode_equals_solo(tmp_path, pack, switches):
             port = s.getsockname()[1]
         out = str(tmp_path / f"{mode}.pkl")
         ctx = mp.get_context("spawn")
-        ps = [ctx.Process(target=_bs_rank, args=(r, 2, 4, port, out, True, pack, mode, switches)) for r in range(8)]
+        ps = [ctx.Process(target=_bs_rank, args=(r, 2, 4, port, out, True, 0, mode, {})) for r in range(8)]
         for p in ps:
             p.start()
         for p in ps:
@@ -358,62 +356,6 @@ def test_batched_decode_equals_solo(tmp_path, pack, switches):
         assert len(bt[rid]) == len(st[rid]) == _BS_NEW
         bad = [i for i, (a, b) in enumerate(zip(bt[rid], st[rid])) if a != b]
         assert not bad, f"request {rid}: batched != solo at steps {bad[:8]} (batch {bt[rid][:12]} solo {st[rid][:12]})"
-
-
-@pytest.mark.parametrize("opts", [{"place_gather": 1}, {"attn_cur_kv": 1}, {"attn0_split": 1}, {"attn_kv_dep": 1}, {"coll_copy": 1}, {"rm_all": 0}, {"coll_pad": 1}, {"carry": 1}])
-def test_batched_decode_place_gather_equals_solo(tmp_path, opts):
-    """place_gather (attention outputs placed by gather + select, not index_copy_) keeps batched == solo."""
-    import torch.multiprocessing as mp
-    res = {}
-    for mode in ("batch", "solo"):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        out = str(tmp_path / f"{mode}.pkl")
-        ctx = mp.get_context("spawn")
-        ps = [ctx.Process(target=_bs_rank, args=(r, 2, 4, port, out, True, 0, mode, opts)) for r in range(8)]
-        for p in ps:
-            p.start()
-        for p in ps:
-            p.join(timeout=900)
-            assert p.exitcode == 0
-        res[mode] = pickle.load(open(out, "rb"))
-    (bt, _), (st, _) = res["batch"], res["solo"]
-    for rid in st:
-        assert bt[rid] == st[rid], rid
-
-
-@pytest.mark.parametrize("opts", [{"place_gather": 1}, {"attn_cur_kv": 1}, {"attn0_split": 1}, {"attn_kv_dep": 1}, {"coll_copy": 1}, {"rm_all": 0}, {"coll_pad": 1}, {"carry": 1}])
-@pytest.mark.parametrize("tp,dp,block,cp", [(2, 4, 4, True), (2, 4, 4, False)])
-def test_place_gather_blocks_match_refops(tmp_path, tp, dp, block, cp, opts):
-    """place_gather (attention outputs placed by gather + select in block regions, decode AND block prefill incl. the
-    CP prefill out step) gives RefOps' tokens on the multi-request schedule."""
-    import torch.multiprocessing as mp
-    from merlin.serving.ergo.neuron.engine.model import ErgoEngine, KVPools, RefOps
-    from merlin.serving.ergo.neuron.engine.synth import Synth, reference_from_synth
-
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    out = str(tmp_path / "rec.pkl")
-    ctx = mp.get_context("spawn")
-    ps = [ctx.Process(target=_rank, args=(r, tp, dp, port, out, block, cp, 4, 0, opts))
-          for r in range(tp * dp)]
-    for p in ps:
-        p.start()
-    for p in ps:
-        p.join(timeout=600)
-        assert p.exitcode == 0
-    rec = pickle.load(open(out, "rb"))[0]
-    cfg = _cfg(tp)
-    pools = {g: KVPools(cfg, (GP + 1) * max(dp, _stripes(dp, cp)), 32, cfg.num_key_value_heads, torch.float32)
-             for g in range(dp)}
-    if cp:
-        for g in range(1, dp):
-            pools[g].g = pools[0].g
-    ref = ErgoEngine(cfg, _layout(1, 1), RefOps(reference_from_synth(Synth(cfg, 3))), pools, groups=list(range(dp)))
-    for b, t in rec:
-        assert ref.forward(b) == t, (b.step, b.kind)
 
 
 def _pipe_rank(rank, tp, dp, port, out_path, cp, block):
@@ -721,7 +663,7 @@ def _fr_rank(rank, tp, dp, port, out_path, cache, short=False, opts=None):
 
 
 @pytest.mark.parametrize("short,opts", [(False, None), (True, None), (True, dict(
-    pack_idx=0, ship_cache=0, reuse_aout=0, cp_fixed_pages=64, block=1, block_prefill=1))])
+    cp_fixed_pages=64, block=1, block_prefill=1))])
 def test_fr_restarts_match_cold(tmp_path, short, opts):
     """fr restarts through prefix hits (SP prefill, dedup / hit-first / age admission) give the cold prefill's tokens
     on the 8-rank CPU engine (real KV pools, CP stripes, head rows); short: the fr records' prompt lengths (one-page

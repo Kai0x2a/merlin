@@ -121,10 +121,6 @@ class Scheduler:
             self.gpool = GlobalPool(gp, smap=self.smap)
             self.nk = self.smap.nkeys
         self.kv = [KVGroup(gp, lp, hp, prefix=prof.prefix_cache, gpool=self.gpool) for _ in range(groups)]
-        for kv in self.kv:
-            kv.evict_batch = prof.evict_batch
-            kv.host_mru, kv.dev_mru = prof.host_evict == "mru", prof.dev_evict == "mru"
-            kv.write_through = prof.host_write_through
         if cp > 1:
             shared: list = []
             for g, kv in enumerate(self.kv):
@@ -143,8 +139,6 @@ class Scheduler:
         self.admit_waits: deque = deque(maxlen=4096)  # seconds from add to admission, recent requests
         self.step_ema: dict = {}  # kind -> EMA of measured step seconds (note_step; decode_target_ms)
         self.lsync_ops: list = []  # (rid, op): ring syncs for this step's SP resumes (sp_resume_min), every group's list
-        if getattr(prof, "kv_pin_slot0", False):
-            self._pin_slot0()
         self.stats = dict(admitted=0, finished=0, cancelled=0, prefill_steps=0, decode_steps=0, mixed_steps=0,
                           prefill_tokens=0, decode_tokens=0, cached_tokens=0, prompt_tokens=0)
 
@@ -211,22 +205,6 @@ class Scheduler:
             out[self.smap.key(j)] += 1
         r.stripe_memo = (depth, list(out))
         return out
-
-    def _pin_slot0(self) -> None:
-        """kv_pin_slot0 (diagnosis, j397 / j412 fr): slot 0 of every global allocation key and local page 0 of every
-        group are never handed out (pinned: refcount 1, off the free lists), so a device path that writes padding rows
-        to pool index 0 instead of the scratch page cannot clobber a live or cached page."""
-        pools = {id(kv.gpool): kv.gpool for kv in self.kv}
-        for gp in pools.values():
-            for k in range(gp.smap.nkeys):
-                pid = gp.smap.page_id(k, 0)
-                if pid in gp.free[k]:
-                    gp.free[k].remove(pid)
-                    gp.ref[pid] += 1
-        for kv in self.kv:
-            if 0 in kv.lfree:
-                kv.lfree.remove(0)
-                kv.lref[0] += 1
 
     def max_span_pages(self) -> int:
         """Largest request span (pages) a group can ever hold."""

@@ -224,21 +224,14 @@ class ErgoEngine:
             R = self.ops.plan_rows(step)
             self.ops.begin(step, R)
             opts = getattr(self.ops, "options", {})
-            torch_moe = opts.get("moe_impl", "torch") == "torch"
             decode_only = all(s.n == 1 for s in batch.seqs)
-            # decode steps: option `block`; steps with prefill rows: option `block_prefill` (0 / 1 = per-layer regions)
             nb = int(opts.get("block", 1)) if decode_only else int(opts.get("block_prefill", 1) or 1)
-            if not decode_only and nb > 1:  # multi-layer prefill regions only for SP steps (rows padded to SP_TQ, one
-                #   chunk plan: few graphs); other prefill steps (tails, prefix-hit remainders) run per-layer regions
-                #   (j254: every (Tq, R, C) variant as its own block graph exhausted HBM in the warm-up)
+            if not decode_only and nb > 1:  # multi-layer prefill regions only for SP steps
                 pre = [s for s in batch.seqs if s.n > 1]
                 if not (len(pre) > 1 and len({s.rid for s in pre}) == 1):
                     nb = 1
-            if not decode_only and opts.get("moe_prefill", "torch") not in ("torch", "nki1", "nki2"):
-                nb = 1  # NKI prefill MoE needs host tables between router and kernel: per-layer regions
             pair = None
-            if nb > 1 and torch_moe:  # multi-layer decode regions (aligned to nb: identical blocks
-                #   share a graph), embedding folded into the first and the LM head into the last
+            if nb > 1:  # multi-layer regions, embedding folded into the first and LM head into the last
                 L = self.cfg.num_hidden_layers
                 x = None
                 for i0 in range(0, L, nb):

@@ -30,10 +30,7 @@ import nki.language as nl
 
 P = 128
 FP8_MAX = 240.0  # E4M3 (trn2 float8_e4m3) largest finite
-# the wide decode epilogue (`_finish_w`) by default: j292 device output equal to the plain one; j314's NaN (planes as
-# kernel-internal HBM read through reshaped views) fixed by wide_keep (j319); j324 (same-job A/B at C1 B1, the integer
-# keep-alive): decode MoE layer ~34 us faster than plain. env ERGO_MOE_WIDE_FIN=0 -> plain
-WIDE_FIN = __import__("os").environ.get("ERGO_MOE_WIDE_FIN", "1") == "1"
+WIDE_FIN = True
 CW = 512
 HQ = 2048
 UP_RUN = 2048
@@ -925,33 +922,3 @@ def route_finish(y0, ds, nw, row_tok, row_w, row_slot, T: int, y1=None, reps: in
     for _rep in range(reps):  # reps > 1: benchmark only (slope = the post-barrier part the EP epilogue pays)
         _finish(planes, RC, H, T, out, st)
     return out
-
-
-def moe_ep_decode_fused(x, gate_b, bias_r, local_rep, rmask, up, up_s2t, down, ds, nw, RC: int, up_run: int = UP_RUN,
-                        nr_up: int = NR_UP, dn_qb: bool = False, dn_run: int = HQ, nr_dn: int = NR_DN,
-                        fp8_act: bool = False, wide_fin: bool = WIDE_FIN, dq: int = 0, ctile: int = 1,
-                        ctc: bool = False, fp8_up: bool = False, priv: bool = False):
-    """Router + work tables (`ergo_router(local_rep=, RC=, rmask=)`) and the allrows EP decode in ONE kernel (no
-    kernel boundary between them; x [T, H] without the pad row). The tables are written by program 0 (as in the
-    router kernel), so both programs pass a core barrier on each before the item loop reads them. Returns the EP
-    kernel's (out, planes..., ssx) and the 7 tables, all of which the caller must consume. (Explicit keyword
-    parameters: the NKI compile path does not bind **kwargs.)
-    priv (ERGO_MOE_FUSED_EP=2): each program builds and reads its OWN table set (no core barriers on the tables)
-    and the EP item loop reuses the router's x^T (no second x load / transposes); returns (EP outputs, every
-    program's table set)."""
-    from .moe_router_nki import ergo_router
-    xT = None
-    if priv:
-        tabs, all_sets, xT = ergo_router(x, gate_b, bias_r, local_rep=local_rep, RC=RC, rmask=rmask, private=True,
-                                         want_xT=True)
-    else:
-        tabs = all_sets = ergo_router(x, gate_b, bias_r, local_rep=local_rep, RC=RC, rmask=rmask)
-    item_e, item_src, item_dst, n_iter, row_tok, row_w, row_slot = tabs
-    if not priv and (nl.num_programs(0) if nl.program_ndim() else 1) == 2:
-        for t_ in (item_e, item_dst, n_iter, row_tok, row_w, row_slot):
-            nisa.core_barrier(t_, (0, 1))
-    res = moe_ep_decode(x, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n_iter, row_tok, row_w, row_slot,
-                        allrows=True, scratch_out=True, x_pad=False, up_run=up_run, nr_up=nr_up, dn_qb=dn_qb,
-                        dn_run=dn_run, nr_dn=nr_dn, fp8_act=fp8_act, wide_fin=wide_fin, dq=dq, ctile=ctile, ctc=ctc,
-                        fp8_up=fp8_up, xT_in=xT)
-    return (*res, *all_sets)

@@ -281,47 +281,6 @@ def test_moe_ep_decode_wide_finish_sim(T, seed):
     assert ((outs[1] - outs[0]).norm() / outs[0].norm()).item() < 1e-5
 
 
-@pytest.mark.parametrize("T,seed,priv,ct", [(4, 41, False, 1), (8, 42, False, 1), (4, 43, True, 2), (8, 44, True, 1),
-                                            (4, 45, True, 1)])
-def test_moe_ep_decode_fused_router_sim(T, seed, priv, ct):
-    """`moe_ep_decode_fused` (router + tables + EP decode in one kernel) == the router kernel followed by the EP
-    kernel (and the CPU reference of its routing). priv (ERGO_MOE_FUSED_EP=2): per-program table sets, no table
-    barriers, the router's x^T reused by the EP kernel; ct: column tiling (both sides)."""
-    from merlin.serving.ergo.neuron.ops.moe_ep_nki import moe_ep_decode, moe_ep_decode_fused
-    from merlin.serving.ergo.neuron.ops.moe_router_nki import ergo_router
-    from merlin.serving.ergo.neuron.ops.moe_tables_nki import local_rep
-
-    g = torch.Generator().manual_seed(seed)
-    Hd, I, E, E_L = 4096, 2048, 64, 4
-    x = (torch.randn(T, Hd, generator=g) * 0.5).to(torch.bfloat16)
-    gate = (torch.randn(Hd, E, generator=g) * 0.05).to(torch.bfloat16)
-    bias = torch.zeros(E)
-    local = torch.tensor([4, 5, 6, 7])
-    bias[4:6] = 5.0  # make this rank's experts busy
-    up, down = rand_fp8(g, E_L, Hd, I), rand_fp8(g, E_L, I, Hd)
-    up_s, dn_s = rand_pow2(g, E_L, I, lo=-13, hi=-9), rand_pow2(g, E_L, Hd, lo=-10, hi=-6)
-    nw = 1 + 0.1 * torch.randn(E_L, Hd, generator=g)
-    ka = moe_layout.kernel_args(up, up_s, down, dn_s, qblocked=True)
-    gb, br, lr_ = moe.router_gate_blocked(gate), moe.router_bias_rep(bias), local_rep(local)
-    rm = torch.ones(T, 1)
-    rm[-1] = 0.0
-    RC = E_L * T
-    kw = dict(up_run=8192, nr_up=4, dn_qb=True, dn_run=8192, nr_dn=4, ctile=ct)
-    res = nki.simulate(nki.jit(moe_ep_decode_fused))[2](
-        bf(x), bf(gb), br.numpy(), lr_.numpy(), rm.numpy(), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]),
-        dn_s.numpy(), nw.numpy(), RC=RC, priv=priv, **kw)
-    got = torch.from_numpy(np.asarray(res[0], dtype=np.float32))
-    tabs = nki.simulate(nki.jit(ergo_router))[2](bf(x), bf(gb), br.numpy(), local_rep=lr_.numpy(), RC=RC,
-                                                  rmask=rm.numpy())
-    xa = torch.cat([x, torch.zeros(1, Hd, dtype=torch.bfloat16)])
-    ref = nki.simulate(nki.jit(moe_ep_decode))[2](
-        bf(xa), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]), dn_s.numpy(), nw.numpy(), *[np.asarray(t) for t in tabs],
-        allrows=True, **kw)
-    ref = torch.from_numpy(np.asarray(_first(ref), dtype=np.float32))
-    assert ref.abs().sum() > 0
-    assert torch.equal(got, ref), (got - ref).abs().max()
-
-
 @pytest.mark.parametrize("T,ct,seed,cc", [(4, 4, 51, False), (8, 4, 52, False), (4, 2, 53, False), (4, 2, 54, True),
                                          (8, 4, 55, True)])
 def test_moe_ep_decode_column_tiling_sim(T, ct, seed, cc):

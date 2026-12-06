@@ -310,7 +310,7 @@ def _hit_tokens(incl: torch.Tensor, T: int, B: int = 128) -> torch.Tensor:
 
 
 def prefill_tables_dev(ids, w, owner, own, own_valid, local_experts, rank: int, world: int, W: int, C: int,
-                       det: bool = False, nozero: bool = False) -> dict:
+                       det: bool = True) -> dict:
     """Device-friendly option-A prefill tables (`ep_prefill_tables` + `prefill_a2a_tables` in one, no sort / scatter:
     compares, cumsums, one-hot sums and index_select only), so the whole prefill MoE layer can be ONE region (and
     live in multi-layer prefill blocks). Same outputs as the host version for the fields the kernels read:
@@ -374,20 +374,6 @@ def prefill_tables_dev(ids, w, owner, own, own_valid, local_experts, rank: int, 
     else:
         n_items = torch.stack([torch.floor((n + 1) / 2) for _ in range(2)]).view(2, 1)  # equal trip counts (j188)
     wl = (w.float().unsqueeze(-1) * hitk.to(f32)).sum(1)                          # [T, E_L] route weights
-    if det and owner is None and nozero:
-        # no plane zeroing (`moe_ep_prefill(slot_first=)`): a token's FIRST route in its program (no lower
-        # same-parity local expert routed) is written, later ones added; touched [T, 2] = the token has a route in
-        # program p (untouched plane rows are never written: the caller masks them)
-        par2 = torch.remainder(ev, 2.0)
-        lower = ((ev.view(E_L, 1) > ev.view(1, E_L)) & (par2.view(E_L, 1) == par2.view(1, E_L))).to(f32)
-        first = 1.0 - ((m @ lower.t()) > 0).to(f32)                               # [T, E_L]
-        touched = torch.stack([(m * (par2 == p_).to(f32).view(1, E_L)).sum(1) > 0 for p_ in (0.0, 1.0)], 1)
-        wf = torch.cat([torch.stack([wl, first], -1), torch.zeros(1, E_L, 2, device=dev)])   # row T: pads
-        sel = wf.reshape(-1, 2).index_select(0, (item_src * E_L + item_e.view(W, 1)).to(i64).reshape(-1))
-        i32 = torch.int32
-        return dict(item_e=item_e.to(i32).view(W, 1), item_src=item_src.to(i32), n_items=n_items.to(i32),
-                    slot_w=sel[:, 0].contiguous().view(W, Tb), slot_first=sel[:, 1].contiguous().view(W, Tb),
-                    touched=touched.to(f32))
     wl = torch.cat([wl, torch.zeros(1, E_L, device=dev)])                          # row T: pads
     slot_w = wl.reshape(-1).index_select(0, (item_src * E_L + item_e.view(W, 1)).to(i64).reshape(-1)).view(W, Tb)
     if owner is None:  # dense combine (`moe_ep_prefill(slot_w=)`): work tables only

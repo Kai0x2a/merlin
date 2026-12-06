@@ -234,15 +234,11 @@ def test_batched_verify_equals_plain(tmp_path, monkeypatch, ring8):
                 [p for p in pairs if p[1] != p[2]][:5]
 
 
-@pytest.mark.parametrize("bf16in", ["0", "1"])
-def test_batched_verify_fp8_kv_committed_bytes(tmp_path, monkeypatch, bf16in):
+def test_batched_verify_fp8_kv_committed_bytes(tmp_path):
     """FP8 global KV (kvquant: one fp32 scale per token and KV head, written with the token): a batched verify step's
     rejected draft rows write only their own (uncommitted) slots. Every request's committed positions hold the same
-    E4M3 bytes, every global layer, as in plain decoding, and the same scales up to float noise (the token's own K / V
-    comes from a 4-row instead of a 1-row matmul); tokens equal. With the drafter's own drafts (all rejected) and with
-    oracle drafts (k = n / 0 / 1 / n - 1). ERGO_KV8_BF16IN=1 (quantize from bf16-rounded K / V): scales equal too."""
+    E4M3 bytes, every global layer, as in plain decoding, and the same scales up to float noise."""
     import numpy as np
-    monkeypatch.setenv("ERGO_KV8_BF16IN", bf16in)  # (the spawned ranks import kvquant with it)
     ref_path, plain = _run(tmp_path, "plain", cp="fp8")
     assert plain["kv"], "no FP8 global KV recorded"
     for mode in ("real", "oracle"):
@@ -257,8 +253,5 @@ def test_batched_verify_fp8_kv_committed_bytes(tmp_path, monkeypatch, bf16in):
               " global layer)", len(common), "| E4M3 bytes differ", len(b8), "| scales differ", len(sdiff),
               "max rel %.2e" % max(srel.values(), default=0), flush=True)
         assert len(common) >= 0.9 * len(plain["kv"]), (len(common), len(plain["kv"]))
-        # a clobbered committed slot (a rejected row's write) would change its bytes and scale wholesale
         assert not b8, sorted(b8)[:10]
         assert max(srel.values(), default=0) < 1e-5, sorted(srel.items(), key=lambda kv: -kv[1])[:5]
-        if bf16in == "1":
-            assert not sdiff, sorted(sdiff)[:10]

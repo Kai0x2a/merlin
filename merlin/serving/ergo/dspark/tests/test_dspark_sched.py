@@ -13,7 +13,7 @@ import pytest
 from merlin.serving.ergo.dspark.accept import accept_len
 from merlin.serving.ergo.dspark.sched import DSparkScheduler
 from merlin.serving.ergo.dspark.stub import EOS, SpecStubRunner, expected
-from merlin.serving.ergo.neuron.engine.batch import DeltaCodec, StepBatch
+from merlin.serving.ergo.neuron.engine.batch import StepBatch
 from merlin.serving.ergo.service import settings as S
 from merlin.serving.ergo.service.scheduler import Scheduler, make_scheduler
 
@@ -39,7 +39,6 @@ def _make(n=3, eos_at=(), monkeypatch=None, cls=None):
 def _drive(sched, runner, script, codec=False, on_step=None):
     """script(sched, outs, step) adds / cancels requests; -> outs, verify records [(tokens, drafts, emitted)]."""
     outs, recs, n, idle = {}, [], 0, 0
-    enc, dec = (DeltaCodec(), DeltaCodec()) if codec else (None, None)
     while True:
         script(sched, outs, n)
         b = sched.schedule()
@@ -51,7 +50,7 @@ def _drive(sched, runner, script, codec=False, on_step=None):
             continue
         n += 1
         if codec:
-            m = dec.decode(pickle.loads(pickle.dumps(enc.encode(b))))
+            m = pickle.loads(pickle.dumps(b))
             assert m == b and m.spec == b.spec, (b.step, b.spec, m.spec)
         res = runner.step(b)
         em = sched.complete(b, res)

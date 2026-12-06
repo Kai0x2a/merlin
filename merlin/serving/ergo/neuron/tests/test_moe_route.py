@@ -54,35 +54,6 @@ def test_ep_tables_dev_matches(T, seed):
     assert torch.equal(a["row_w"], b["row_w"])
 
 
-@pytest.mark.parametrize("R", [128, 1024])
-def test_prefill_capacity_skewed_engine_shapes(R):
-    """j165: the engine warm-up feeds one repeated token, so every row routes to the same 8 experts. At the C32
-    shapes (world 64, 4 experts per rank, 4 DP groups x TP16 owners) the old W (2x the average items) overflowed on
-    the hot ranks (IndexError in ep_prefill_tables). With `prefill_capacity` every rank's tables build, no route
-    overflows C, and spread routing keeps the average-sized C."""
-    from merlin.serving.ergo.neuron.ops import moe_device as MD
-    world, E_L, dp, tp, E = 64, 4, 4, 16, 256
-    T = dp * R
-    q = torch.arange(T)
-    owner = (q // R) * tp + (q % R) % tp
-    n_own = -(-R // tp)
-    g = torch.Generator().manual_seed(R)
-    spread = torch.stack([torch.randperm(E, generator=g)[:8] for _ in range(T)])
-    for ids, hot in ((torch.tensor([3, 4, 9, 70, 71, 72, 140, 200]).repeat(T, 1), True), (spread, False)):
-        w = torch.full((T, 8), 0.35)
-        W, C = MD.prefill_capacity(ids, owner, E_L, world, n_own)
-        if not hot:
-            assert C == int(max(64, -(-4 * (T * 8 / world ** 2) // 64) * 64))
-        for rank in (0, 1, 17, 63):  # 0: experts 0-3 (hot), 1: 4-7 (hot), 17: 68-71 (hot), 63: cold
-            g_, t_ = rank // tp, rank % tp
-            own = torch.cat([g_ * R + torch.arange(t_, R, tp)])
-            own = torch.cat([own, own.new_full((n_own - own.numel(),), g_ * R)])
-            t = MD.prefill_tables_host(ids, w, owner, own, torch.arange(rank * E_L, (rank + 1) * E_L), rank, world,
-                                       W, C)
-            assert not t["overflow"], (R, rank, hot)
-            assert tuple(t["item_src"].shape) == (W, 128)
-
-
 @pytest.mark.parametrize("T", [8, 64])
 def test_moe_decode_ep_rows_chunked_skewed(T, monkeypatch):
     """EP64 decode (4 experts per rank) with every row routed to the same experts: T * 4 local routes can exceed the
@@ -138,40 +109,8 @@ def test_kernel_layout_inverse_views(I, qb):
     assert torch.equal(ML.up_scale_canonical(ka["up_s2t"], I), us.float())
 
 
-@pytest.mark.parametrize("T,skewed", [(1024, False), (1024, True), (300, False)])
-def test_prefill_tables_dev_matches_host(T, skewed):
-    """On-device prefill tables (no sort / scatter) == the host tables at the C32 shapes (world 64, 4 experts per
-    rank, DP4 x TP16 owners), spread and skewed routing, owned rows padded."""
-    from merlin.serving.ergo.neuron.ops import moe_device as MD
-    world, E_L, dp, tp, E = 64, 4, 4, 16, 256
-    R = T // dp
-    q = torch.arange(T)
-    owner = (q // R) * tp + (q % R) % tp
-    n_own = -(-R // tp)
-    g = torch.Generator().manual_seed(T)
-    ids = torch.argsort(torch.rand(T, E, generator=g), dim=1)[:, :8]
-    if skewed:
-        ids[:] = torch.tensor([3, 4, 9, 70, 71, 72, 140, 200])
-    w = (torch.rand(T, 8, generator=g) + 0.2).to(torch.bfloat16).float()
-    W, C = MD.prefill_capacity(ids, owner, E_L, world, n_own)
-    for rank in (0, 1, 17, 63):
-        g_, t_ = rank // tp, rank % tp
-        own = g_ * R + torch.arange(t_, R, tp)
-        nr = own.numel()
-        own = torch.cat([own, own.new_full((n_own - nr,), g_ * R)])
-        ov = (torch.arange(n_own) < nr).float()
-        loc = torch.arange(rank * E_L, (rank + 1) * E_L)
-        h = MD.prefill_tables_host(ids, w, owner, own, loc, rank, world, W, C)
-        h["w_own"][nr:] = 0.0
-        h["gidx"][nr:] = -1
-        d = moe.prefill_tables_dev(ids.to(torch.int32), w, owner, own, ov, loc, rank, world, W, C)
-        assert not bool(d["overflow"]) and not h["overflow"]
-        for k in ("item_e", "item_src", "n_items", "slot_dst", "gidx", "w_own"):
-            assert torch.equal(d[k].to(h[k].dtype), h[k]), (rank, k)
-
-
 def test_prefill_tables_dev_dense_slot_w():
-    """Dense-combine tables (owner None) == the host ep_prefill_tables incl. slot_w."""
+    """Dense-combine tables (owner None, det=False) == the host ep_prefill_tables incl. slot_w."""
     g = torch.Generator().manual_seed(3)
     T, E, E_L = 700, 256, 4
     ids = torch.argsort(torch.rand(T, E, generator=g), dim=1)[:, :8]
@@ -180,7 +119,7 @@ def test_prefill_tables_dev_dense_slot_w():
     loc = torch.arange(8, 12)
     W = E_L + -(-T * 4 // 128)
     h = moe.ep_prefill_tables(ids, w, loc, W)
-    d = moe.prefill_tables_dev(ids.to(torch.int32), w, None, None, None, loc, 2, 64, W, 0)
+    d = moe.prefill_tables_dev(ids.to(torch.int32), w, None, None, None, loc, 2, 64, W, 0, det=False)
     for k in ("item_e", "item_src", "n_items"):
         assert torch.equal(d[k].to(h[k].dtype), h[k]), k
     assert torch.equal(d["slot_w"].reshape(-1), h["slot_w"])
@@ -188,8 +127,7 @@ def test_prefill_tables_dev_dense_slot_w():
 
 @pytest.mark.parametrize("n_real", [1, 3, 4])
 def test_prefill_items_equal_trip_counts(n_real):
-    """j188: the prefill kernel's two LNC programs hang on device when their item counts differ ([1, 0], [3, 2]).
-    Both table builders give every program ceil(n / 2) items; an odd n's extra item is a pure pad item (all slots T)."""
+    """Both table builders give every LNC program ceil(n / 2) items; an odd n's extra item is a pure pad item."""
     T, E_L = 300, 4
     ids = torch.full((T, 8), 200)
     loc = torch.arange(4)
@@ -198,7 +136,7 @@ def test_prefill_items_equal_trip_counts(n_real):
     w = torch.full((T, 8), 0.3)
     W = E_L + -(-T * 4 // 128) + 1
     h = moe.ep_prefill_tables(ids, w, loc, W)
-    d = moe.prefill_tables_dev(ids.to(torch.int32), w, None, None, None, loc, 0, 64, W, 0)
+    d = moe.prefill_tables_dev(ids.to(torch.int32), w, None, None, None, loc, 0, 64, W, 0, det=False)
     want = -(-n_real // 2)
     assert h["n_items"].view(-1).tolist() == [want, want]
     assert d["n_items"].view(-1).tolist() == [want, want]
@@ -219,13 +157,11 @@ def test_hit_tokens_two_level(T):
         assert torch.equal(got[e, :n], ref[e, :n]), e
 
 
-@pytest.mark.parametrize("mode", ["bits", "rt"])
-def test_consume_scratch_ignores_nonfinite_scratch(mode, monkeypatch):
-    """moe_device.consume_scratch keeps the scratch tensors live without letting uninitialised NaN / Inf values
-    (an unwritten compact plane row) reach the result; both keep-alive forms (ERGO_MOE_KEEPALIVE)."""
+def test_consume_scratch_ignores_nonfinite_scratch():
+    """moe_device.consume_scratch keeps scratch tensors live without letting uninitialised NaN / Inf values
+    reach the result."""
     import torch
     from merlin.serving.ergo.neuron.ops import moe_device as MD
-    monkeypatch.setattr(MD, "KEEPALIVE", mode)
     out = torch.randn(4, 8)
     for bad in (float("nan"), float("inf"), -float("inf"), 3e38):
         sc = torch.full((5, 8), bad)

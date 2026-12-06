@@ -175,14 +175,4 @@ def test_index_counts_constant_time_match_lists(monkeypatch):
 
 
 def test_spl_merge_default_on():
-    """ERGO_CP_SPL_MERGE defaults to on (j418: merge-on FP8 truncated cp_check 12/12); =0 restores the two-part step."""
-    import os
-    import subprocess
-    import sys
-    code = "from merlin.serving.ergo.neuron.engine import cp_attn as C; print(C.SPL_MERGE)"
-    env = {k: v for k, v in os.environ.items() if k != "ERGO_CP_SPL_MERGE"}
-    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout
-    assert out.strip() == "True"
-    out = subprocess.run([sys.executable, "-c", code], env=dict(env, ERGO_CP_SPL_MERGE="0"), capture_output=True,
-                         text=True, check=True).stdout
-    assert out.strip() == "False"
+    assert CPA.SPL_MERGE is True

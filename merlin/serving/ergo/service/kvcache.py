@@ -152,12 +152,8 @@ class KVGroup:
         self.host_used = 0
         self.host_free: list[int] = []
         self.host_next = 0
-        self.host_heap: list = []  # (used, -depth, seq, node) of host entries, LRU first (stale entries skipped)
+        self.host_heap: list = []  # (used, -depth, seq, used, node) of host entries, LRU first
         self.host_seq = 0
-        self.evict_batch = 1  # global pages freed per eviction pass when the pool is empty (scheduler: evict_batch)
-        self.host_mru = False  # host tier full: drop the most recently spilled first (cyclic reuse; scheduler knob)
-        self.write_through = False  # copy prompt pages to the host tier at insertion (scheduler knob host_write_through)
-        self.dev_mru = False  # device pool empty: evict the most recently used cached leaf first (cyclic reuse)
         self.clock = 0
         self.ops: list[tuple] = []  # pending KV ops for the next step
         self.stats = dict(hits=0, hit_tokens=0, host_hits=0, spills=0, fills=0, evictions=0, window_drops=0)
@@ -239,12 +235,8 @@ class KVGroup:
                     if self.lfree:
                         return
         gf = self.gpool.free[stripe or 0]
-        want = max(1, self.evict_batch) if pool == "g" else 1
-        # leaves only, least recently used first; a parent becomes a leaf once its children are gone (pushed then):
-        # one heap per pass instead of a scan of every node per evicted page
-        sgn = -1 if self.dev_mru else 1  # dev_mru: the most recently used cached leaf goes first
-        if self._heap_epoch != self.gpool.epoch:  # one heap per step (entries are re-validated when popped)
-            self._heap = [(sgn * n.used, -n.depth, i, n) for i, n in enumerate(self.nodes.values())
+        if self._heap_epoch != self.gpool.epoch:  # one LRU leaf heap per step (entries re-validated when popped)
+            self._heap = [(n.used, -n.depth, i, n) for i, n in enumerate(self.nodes.values())
                           if n.children == 0 and self.gref[n.page] == 1]
             heapq.heapify(self._heap)
             self._heap_epoch, self._heap_seq = self.gpool.epoch, len(self._heap)
@@ -256,9 +248,9 @@ class KVGroup:
             par = self.nodes.get(n.parent)
             self._evict(n)
             if par is not None and par.children == 0 and self.gref[par.page] == 1:
-                heapq.heappush(heap, (sgn * par.used, -par.depth, self._heap_seq, par))
+                heapq.heappush(heap, (par.used, -par.depth, self._heap_seq, par))
                 self._heap_seq += 1
-            if (pool == "g" and len(gf) >= want) or (pool == "l" and self.lfree):
+            if (pool == "g" and gf) or (pool == "l" and self.lfree):
                 return
 
     def _drop_window(self, n: Node, spill: bool) -> None:
@@ -286,18 +278,16 @@ class KVGroup:
         page, spill = n.page, self.host_cap > 0
         if n.window:
             self._drop_window(n, spill=spill)
-        copied = n.host_page >= 0  # write_through: the host copy exists already (no D2H on eviction)
-        if spill and not copied:
+        if spill:
             self._host_make_room(1)
             spill = self.host_used + 1 <= self.host_cap
         if spill:
-            hid = n.host_page if copied else self._host_alloc()
-            if not copied:
-                self._op(("spill", "g", page, hid))
+            hid = self._host_alloc()
+            self._op(("spill", "g", page, hid))
             n.host_page, n.page, n.children = hid, -1, 0
             self.host[n.key] = n
             self.host_seq += 1
-            heapq.heappush(self.host_heap, self._hkey(n))
+            heapq.heappush(self.host_heap, (n.used, -n.depth, self.host_seq, n.used, n))
             self.stats["spills"] += 1
         elif n.host_window:
             for hid in n.host_window:
@@ -325,12 +315,6 @@ class KVGroup:
         for hid in n.host_window or ():
             self._host_release(hid)
         n.host_page, n.host_window = -1, None
-
-    def _hkey(self, n: Node) -> tuple:
-        """Host heap entry: least recently used first (default) or most recently spilled first (host_mru)."""
-        if self.host_mru:
-            return (-n.used, n.depth, -self.host_seq, n.used, n)
-        return (n.used, -n.depth, self.host_seq, n.used, n)
 
     def _host_make_room(self, k: int) -> None:
         """Drop least-recently-used host entries (never the path being taken now) until k pages fit: a heap of the
@@ -448,12 +432,6 @@ class KVGroup:
                 self.nodes[k] = n
                 if parent in self.nodes:
                     self.nodes[parent].children += 1
-                if self.write_through and self.host_cap:  # host copy now: a later device eviction is a drop
-                    self._host_make_room(1)
-                    if self.host_used + 1 + WINDOW_PAGES <= self.host_cap:
-                        n.host_page = self._host_alloc()
-                        self._op(("spill", "g", n.page, n.host_page))
-                        self.stats["wt_spills"] = self.stats.get("wt_spills", 0) + 1
             elif n.page != gpages[m - 1]:
                 # the same prefix is cached in another page (a concurrent miss): keep the cached one (pinned by the
                 # request if one of its own pages is cached below it)

@@ -419,8 +419,6 @@ def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups:
         log(f"warmup B {c['label']}: first {dt:.2f} s, then {warm * 1e3:.1f} ms")
         if progress:
             progress(j + 1, len(cases), c["label"])
-    if hasattr(ops, "warm_kvops"):  # ERGO_KV_BATCH_OPS: the batched host-tier spill / fill regions per page bucket
-        ops.warm_kvops()
     if hasattr(ops, "warm_lsync"):  # the ring-sync KV op's region (SP prefill of prefix hits, dspark streaks)
         t3 = time.perf_counter()
         ops.warm_lsync()

@@ -19,7 +19,7 @@ above before attention reads them (the kernels' order). Decode = n == 1.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 
 PAGE_TOKENS = 128
 FEED = -1  # step pipelining: a decode row fed with this token takes the feeding step's token of the same rid
@@ -128,78 +128,3 @@ class ModelRunner:
 
     def close(self) -> None:
         pass
-
-
-# ------------------------------------------------------------------------------------------------ step broadcast
-_BASE = ("step", "kind", "seqs", "ops")  # StepBatch fields the delta carries itself; the others ride as they are
-
-
-class DeltaCodec:
-    """Delta StepBatch for the step broadcast (INTERFACES "Step broadcast: delta StepBatch"): rank 0 `encode`s each
-    StepBatch against what it sent before (per (rid, group): the global page list's sent length and the local pages
-    by page index), peers `decode` with the same state into the exact StepBatch. Page lists returned are fresh copies
-    (a prepared step may hold them while the next delta is applied). A row seen again after a gap is still a delta:
-    tables persist until `forget` (rids idle for `idle_steps`) or `clear` (reset)."""
-
-    def __init__(self, idle_steps: int = 4096):
-        self.tab: dict = {}  # (rid, group) -> [gpages list, {local page index: page}, last step]
-        self.last = None  # last step id applied
-        self.idle = idle_steps
-
-    def clear(self) -> None:
-        self.tab.clear()
-        self.last = None
-
-    def encode(self, b: StepBatch, full: bool = False) -> dict:
-        rows = []
-        for s in b.seqs:
-            k = (s.rid, s.group)
-            t = self.tab.get(k)
-            lm = {s.lbase + i: p for i, p in enumerate(s.lpages)}
-            if full or t is None or len(s.gpages) < len(t[0]) or s.gpages[:len(t[0])] != t[0]:
-                rows.append((s.rid, s.group, s.start, s.tokens, s.sample, "F", list(s.gpages), s.lbase, list(s.lpages)))
-                self.tab[k] = [list(s.gpages), lm, b.step]
-                continue
-            g0 = len(t[0])
-            ln = {i: p for i, p in lm.items() if t[1].get(i) != p}
-            rows.append((s.rid, s.group, s.start, s.tokens, s.sample, "D", g0, s.gpages[g0:], len(s.gpages),
-                         s.lbase, len(s.lpages), ln))
-            t[0] = list(s.gpages)
-            t[1].update(ln)
-            t[2] = b.step
-        msg = dict(step=b.step, prev=self.last, kind=b.kind, ops=b.ops, rows=rows,
-                   x={f.name: getattr(b, f.name) for f in fields(b) if f.name not in _BASE})  # feed, ...
-        self.last = b.step
-        self._gc(b.step)
-        return msg
-
-    def decode(self, m: dict) -> StepBatch:
-        if m["prev"] != self.last:
-            raise RuntimeError(f"delta step {m['step']} applies to step {m['prev']}, this rank is at {self.last}")
-        seqs = []
-        for r in m["rows"]:
-            rid, group, start, tokens, sample, how = r[:6]
-            k = (rid, group)
-            if how == "F":
-                gp, lbase, lp = r[6], r[7], r[8]
-                self.tab[k] = [list(gp), {lbase + i: p for i, p in enumerate(lp)}, m["step"]]
-            else:
-                g0, gnew, glen, lbase, ln, lnew = r[6:]
-                t = self.tab[k]
-                if len(t[0]) != g0:
-                    raise RuntimeError(f"delta step {m['step']}: rid {rid} has {len(t[0])} global pages, delta from {g0}")
-                t[0] = t[0][:g0] + list(gnew)
-                assert len(t[0]) == glen
-                t[1].update(lnew)
-                t[2] = m["step"]
-                lp = [t[1][lbase + i] for i in range(ln)]
-                gp = t[0]
-            seqs.append(SeqRows(rid, group, start, list(tokens), list(self.tab[k][0]), lbase, list(lp), sample))
-        self.last = m["step"]
-        self._gc(m["step"])
-        return StepBatch(m["step"], m["kind"], seqs, m["ops"], **m.get("x", {}))
-
-    def _gc(self, step: int) -> None:
-        if len(self.tab) > 256:
-            for k in [k for k, t in self.tab.items() if step - t[2] > self.idle]:
-                del self.tab[k]

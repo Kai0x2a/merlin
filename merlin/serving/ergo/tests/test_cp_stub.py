@@ -13,7 +13,6 @@ from dataclasses import replace
 
 import pytest
 
-from merlin.serving.ergo.neuron.engine.batch import DeltaCodec
 from merlin.serving.ergo.service import settings as S
 from merlin.serving.ergo.service.scheduler import Scheduler
 from merlin.serving.ergo.service.stub import PAGE, ErgoStubRunner, expected
@@ -59,7 +58,6 @@ def _fr_run(knobs: dict, seed: int, records: int = 6, T: int = 96, churn: int = 
         prof = replace(S.get("C32"), host_pages=host, **knobs)
         sched = Scheduler(prof, 4, 400, 127, host_pages=host, max_seqs=8, cp=8, split_from=96, split_rep=200)
     run = SPStub(4, sched.smap.total_ids(), 127, 8)
-    enc, dec = DeltaCodec(), DeltaCodec()
     rng = random.Random(seed)
     recs = []
     for i in range(records):
@@ -80,9 +78,7 @@ def _fr_run(knobs: dict, seed: int, records: int = 6, T: int = 96, churn: int = 
         b = sched.schedule()
         assert b is not None, ("stuck", len(sched.waiting))
         steps += 1
-        bb = dec.decode(enc.encode(b))
-        assert bb == b, b.step
-        for rid, tok, fin in sched.complete(b, run.step(bb)):
+        for rid, tok, fin in sched.complete(b, run.step(b)):
             if rid not in live:
                 continue
             live[rid][3].append(tok)
@@ -115,28 +111,6 @@ def test_cp_split_fr_restarts_exact(knobs):
     assert sched.stats.get("sp_prefills", 0) > 0 and steps > 100
     if knobs.get("sp_resume_min"):
         assert sched.stats.get("sp_resumes", 0) > 0, sched.stats
-
-
-def test_kv_pin_slot0_never_hands_out_slot0():
-    """kv_pin_slot0 (diagnosis): no step references slot 0 of any global key or local page 0; outputs stay exact."""
-    knobs = dict(sp_oldest=True, admit_skip_s=600, admit_hit_first=True, admit_dedup=True, kv_pin_slot0=True,
-                 sp_prefill=True)
-    prof = replace(S.get("C32"), host_pages=96, **knobs)
-    sched = Scheduler(prof, 4, 400, 127, host_pages=96, max_seqs=8, cp=8, split_from=96, split_rep=200)
-    slot0 = {sched.smap.page_id(k, 0) for k in range(sched.smap.nkeys)}
-    seen = []
-    orig = sched.schedule
-
-    def spy():
-        b = orig()
-        if b is not None:
-            seen.extend((set(s.gpages) & slot0) | ({0} & set(s.lpages) and {"l0"}) for s in b.seqs)
-        return b
-
-    sched.schedule = spy
-    recs, sched2, steps = _fr_run(knobs, seed=3, sched=sched)
-    assert all(not rc["bad"] for rc in recs) and steps > 50
-    assert not any(seen), [x for x in seen if x][:5]
 
 
 def test_cp_out_of_pages_preempts_not_crash():

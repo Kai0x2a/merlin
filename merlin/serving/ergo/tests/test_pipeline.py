@@ -10,7 +10,7 @@ import pickle
 import random
 from dataclasses import replace
 
-from merlin.serving.ergo.neuron.engine.batch import FEED, DeltaCodec
+from merlin.serving.ergo.neuron.engine.batch import FEED
 from merlin.serving.ergo.service import settings as S
 from merlin.serving.ergo.service.scheduler import Scheduler
 from merlin.serving.ergo.service.steploop import StepLoop
@@ -126,12 +126,3 @@ def test_ahead_declines_while_anything_else_is_due():
     assert sched.schedule_ahead(loop.pending[0]) is not None  # lone decoder: pipelined
     sched.add(1, b, 40, True)  # an admission is possible -> drain
     assert sched.schedule_ahead(loop.pending[0]) is None
-
-
-def test_feed_rides_the_delta_codec():
-    from merlin.serving.ergo.neuron.engine.batch import SeqRows, StepBatch
-    enc, dec = DeltaCodec(), DeltaCodec()
-    b1 = StepBatch(1, "decode", [SeqRows(1, 0, 5, [3], [0], 0, [1], True)], [[]])
-    b2 = StepBatch(2, "decode", [SeqRows(1, 0, 6, [FEED], [0], 0, [1], True)], [[]], feed=1)
-    for b in (b1, b2):
-        assert dec.decode(pickle.loads(pickle.dumps(enc.encode(b)))) == b

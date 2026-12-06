@@ -80,7 +80,7 @@ def main() -> int:
     ap.add_argument("--out", default=os.environ.get("VIBESYS_ARTIFACTS_DIR", "logs/smoke"))
     ap.add_argument("--task", default="ergo-agentx-uc-c32")
     ap.add_argument("--profile", default="C32")
-    ap.add_argument("--configs", default='[{}, {"block": 16}, {"block": 1, "moe_impl": "nki_decode"}]')
+    ap.add_argument("--configs", default='[{}, {"block": 16}, {"block": 1, "moe_decode": "nki"}]')
     ap.add_argument("--harness", action="store_true")
     ap.add_argument("--harness-duration", type=int, default=120, help="benchmark window, s")
     ap.add_argument("--harness-entries", type=int, default=2, help="dataset entries (traces)")

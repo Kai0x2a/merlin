@@ -78,8 +78,6 @@ jobs:
           pytest -q -m "not device and not slow" \
             merlin/serving/ergo/tests/test_skeleton.py \
             merlin/serving/ergo/tests/test_scheduler.py \
-            merlin/serving/ergo/tests/test_delta_codec.py \
-            merlin/serving/ergo/tests/test_hostpack.py \
             merlin/serving/ergo/tests/test_cp_stub.py \
             merlin/serving/ergo/tests/test_spec_batch.py \
             merlin/serving/ergo/tests/test_peer_watchdog.py \
