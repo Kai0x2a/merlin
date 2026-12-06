@@ -1,0 +1,25 @@
+name: New Model / Experiment Bring-up
+description: Propose a new self-contained vertical stack under merlin/serving/ or merlin/training/.
+labels: ["type:bringup"]
+body:
+  - type: input
+    id: path
+    attributes:
+      label: Proposed Package Path
+      placeholder: "e.g. merlin/serving/glm5 or merlin/training/rl"
+    validations:
+      required: true
+  - type: textarea
+    id: overview
+    attributes:
+      label: Model / Workload & Target Hardware
+      placeholder: "Model architecture, precision, target benchmark/metric, and VibeSys task name (.vibesys/tasks/...)."
+    validations:
+      required: true
+  - type: textarea
+    id: milestones
+    attributes:
+      label: Initial Parallelizable Sub-Issues
+      placeholder: "List the first 3-5 independent issues (CPU reference, kernels, KV/scheduler, simulator, VibeSys evaluator)."
+    validations:
+      required: true

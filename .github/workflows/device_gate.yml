@@ -1,0 +1,46 @@
+name: Tier 2 Trainium2 Device Gate (Maintainer-Triggered)
+
+# Security note: NEVER trigger self-hosted Trainium2 runners automatically on untrusted
+# pull_request events. Require maintainer review and manual workflow_dispatch (or an
+# explicit label check scoped to trusted commits).
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref / PR commit SHA to test on Trainium2"
+        required: true
+        default: "main"
+      package:
+        description: "Target Merlin package"
+        required: true
+        type: choice
+        options:
+          - serving/ergo
+          - serving/multimodal
+          - serving/megakernel
+          - training/rl
+      gate:
+        description: "Device gate profile"
+        required: true
+        type: choice
+        options:
+          - smoke
+          - fr-restart
+          - microbench
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch-gate:
+    # Enable once a self-hosted trn2 runner is registered with labels [self-hosted, trn2]
+    if: false
+    runs-on: [self-hosted, trn2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Run VibeSys / Trainium2 device gate
+        run: |
+          echo "Package: merlin/${{ inputs.package }} | Gate: ${{ inputs.gate }}"
+          echo "Wire vibesys-cli submit command here once runner credentials and mounts are configured."

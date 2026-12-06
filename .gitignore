@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# VibeSys runtime state & heavy job artifacts (never commit)
+.vibesys-state/
+*.pkl
+*.neff
+*.hlo
+*.safetensors
+*.bin
+*.pt
+
+# Neuron / NKI caches & local dumps
+/cache/
+neuron_cache/
+nki_cache/
+.claude/
+.codex/
+.DS_Store
+*.log
+*.tmp

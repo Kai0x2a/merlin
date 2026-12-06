@@ -1,0 +1,16 @@
+# Default code owners — update GitHub handles as sub-teams form
+* @uw-syfi
+
+# Shared thin shell (requires maintainer review)
+/merlin/api/ @uw-syfi
+/merlin/bench/ @uw-syfi
+/merlin/runtime/ @uw-syfi
+/scripts/ @uw-syfi
+/.github/ @uw-syfi
+
+# Self-contained vertical stacks
+/merlin/serving/ergo/ @uw-syfi
+/merlin/serving/multimodal/ @uw-syfi
+/merlin/serving/megakernel/ @uw-syfi
+/merlin/training/rl/ @uw-syfi
+/.vibesys/tasks/ @uw-syfi

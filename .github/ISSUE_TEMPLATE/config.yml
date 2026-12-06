@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Architecture & Isolation Rules
+    url: https://github.com/uw-syfi/merlin/blob/main/docs/ARCHITECTURE.md
+    about: Read package boundaries before proposing cross-package changes.
+  - name: Trainium2 Pitfalls
+    url: https://github.com/uw-syfi/merlin/blob/main/docs/TRN2_PITFALLS.md
+    about: Common neuronx-cc and Trn2 hardware lessons captured from bring-ups.

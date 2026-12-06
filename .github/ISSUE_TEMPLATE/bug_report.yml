@@ -1,0 +1,30 @@
+name: Bug / Correctness Issue
+description: Report a numerical mismatch, runtime crash, OOM, or compiler miscompile.
+labels: ["type:bug"]
+body:
+  - type: dropdown
+    id: package
+    attributes:
+      label: Package
+      options:
+        - merlin/serving/ergo
+        - merlin/serving/multimodal
+        - merlin/serving/megakernel
+        - merlin/training/rl
+        - merlin/shared
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproducer
+      placeholder: "Commit SHA, profile/env flags, exact command, and smallest layer/row shape that reproduces."
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed vs. Expected
+      placeholder: "Include relative hidden error, token flips (tier A/B/C), or stack trace."
+    validations:
+      required: true

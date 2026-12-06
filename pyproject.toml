@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "merlin"
+version = "0.1.0"
+description = "Model-specific Trainium2/NKI serving, training, and megakernel implementations under one shared harness."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+api = [
+    "aiohttp>=3.9",
+]
+ergo = [
+    "aiohttp>=3.9",
+    "jinja2>=3.1",
+    "numpy>=1.24",
+    "safetensors>=0.4",
+    "tokenizers>=0.19",
+]
+multimodal = [
+    "aiohttp>=3.9",
+    "numpy>=1.24",
+    "pillow>=10.0",
+]
+rl = [
+    "numpy>=1.24",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.setuptools.packages.find]
+include = ["merlin*"]
+exclude = ["merlin.*.tests*", "merlin.*.*.tests*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]

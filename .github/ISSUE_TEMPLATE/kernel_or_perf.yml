@@ -1,0 +1,59 @@
+name: Kernel / Performance / Feature Task
+description: Contract-bounded task scoped so a contributor or VibeSys agent can implement it independently.
+labels: ["type:perf", "status:ready"]
+body:
+  - type: dropdown
+    id: package
+    attributes:
+      label: Target Package
+      options:
+        - merlin/serving/ergo
+        - merlin/serving/multimodal
+        - merlin/serving/megakernel
+        - merlin/training/rl
+        - merlin/api (shared)
+        - merlin/bench (shared)
+        - merlin/runtime (shared)
+    validations:
+      required: true
+  - type: dropdown
+    id: hw_req
+    attributes:
+      label: Hardware Required to Develop
+      options:
+        - cpu-only (unit tests / NKI sim / CPU Gloo / replay)
+        - trn2-1core (single-core NKI microbench)
+        - trn2-node (full 16-chip / 64-LNC2 run)
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal & Expected Impact
+      placeholder: "What problem does this solve? Include measured baseline & expected speedup / capacity gain."
+    validations:
+      required: true
+  - type: textarea
+    id: owned_paths
+    attributes:
+      label: Owned Paths & Frozen Interface Contract
+      placeholder: "Exact directories/files this issue owns, plus input/output tensor shapes, dtypes, or API contract from docs/INTERFACES.md."
+    validations:
+      required: true
+  - type: textarea
+    id: cpu_gate
+    attributes:
+      label: Local CPU Acceptance Gate
+      placeholder: "Exact pytest / simulator / replay command that must pass on CPU before opening a PR."
+    validations:
+      required: true
+  - type: textarea
+    id: device_gate
+    attributes:
+      label: Trainium2 Device Gate (Maintainer / VibeSys)
+      placeholder: "Exact 1-core microbench, 4-layer cp_check, or full AgentX gate + numeric tolerance (or 'N/A' for pure CPU/sim issues)."
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-Goals & Related Known Dead Ends
+      placeholder: "Out-of-scope changes and links to KNOWN_DEAD_ENDS.md entries so we avoid repeating ruled-out approaches."
