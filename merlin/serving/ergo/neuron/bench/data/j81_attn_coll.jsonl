@@ -1,0 +1,24 @@
+{"partition": "cp8_mix", "op": "all_gather", "bytes": 8192, "ranks": 8, "t1_ms": 0.7386921749760708, "tK_ms": 1.236541891315331, "per_op_us": 7.778901817800941, "ok": true}
+{"partition": "cp8_mix", "op": "all_gather", "bytes": 65536, "ranks": 8, "t1_ms": 0.6347785044151047, "tK_ms": 1.5112529043108225, "per_op_us": 13.69491249837059, "ok": true}
+{"partition": "cp8_mix", "op": "all_gather", "bytes": 4194304, "ranks": 8, "ok": false, "err": "RuntimeError: Failed to schedule neff execution. status=2 message=Invalid"}
+{"partition": "cp8_mix", "op": "all_to_all", "bytes": 16384, "ranks": 8, "t1_ms": 0.6538099842146039, "tK_ms": 1.3178795537290473, "per_op_us": 10.376087023663178, "ok": true}
+{"partition": "cp8_mix", "op": "all_to_all", "bytes": 131072, "ranks": 8, "t1_ms": 0.689653765099744, "tK_ms": 1.4513340235377352, "per_op_us": 11.901254038093613, "ok": true}
+{"partition": "cp8_mix", "op": "all_to_all", "bytes": 8388608, "ranks": 8, "t1_ms": 0.837366508009533, "tK_ms": 8.785467827692628, "per_op_us": 124.18908312004835, "ok": true}
+{"partition": "cp8_mix", "op": "reduce_scatter", "bytes": 131072, "ranks": 8, "t1_ms": 0.6076058916126689, "tK_ms": 2.279599333026757, "per_op_us": 26.124897522095125, "ok": true}
+{"partition": "cp8_mix", "op": "reduce_scatter", "bytes": 1048576, "ranks": 8, "t1_ms": 0.9438334071698288, "tK_ms": 3.4953510699172816, "per_op_us": 39.86746348042895, "ok": true}
+{"partition": "tp8_s4", "op": "all_gather", "bytes": 8192, "ranks": 8, "t1_ms": 0.9029343646640579, "tK_ms": 3.44768677217265, "per_op_us": 39.76175636732175, "ok": true}
+{"partition": "tp8_s4", "op": "all_gather", "bytes": 65536, "ranks": 8, "t1_ms": 0.8106953580863774, "tK_ms": 3.7465347597996392, "per_op_us": 45.872490651769716, "ok": true}
+{"partition": "tp8_s4", "op": "all_gather", "bytes": 4194304, "ranks": 8, "t1_ms": 1.9932020572014153, "tK_ms": 42.36125010453785, "per_op_us": 630.7507507396318, "ok": true}
+{"partition": "tp8_s4", "op": "all_to_all", "bytes": 16384, "ranks": 8, "t1_ms": 0.9596409508958459, "tK_ms": 2.5637021947962544, "per_op_us": 25.063456935943883, "ok": true}
+{"partition": "tp8_s4", "op": "all_to_all", "bytes": 131072, "ranks": 8, "t1_ms": 1.0779374744743109, "tK_ms": 2.8003820567391813, "per_op_us": 26.9131965978886, "ok": true}
+{"partition": "tp8_s4", "op": "all_to_all", "bytes": 8388608, "ranks": 8, "t1_ms": 2.3939110416298113, "tK_ms": 23.733847374872614, "per_op_us": 333.4365052069188, "ok": true}
+{"partition": "tp8_s4", "op": "reduce_scatter", "bytes": 131072, "ranks": 8, "t1_ms": 1.1089175706729293, "tK_ms": 4.306870776539047, "per_op_us": 49.96801884165809, "ok": true}
+{"partition": "tp8_s4", "op": "reduce_scatter", "bytes": 1048576, "ranks": 8, "t1_ms": 1.093933933104078, "tK_ms": 5.2996939785468085, "per_op_us": 65.71500071004266, "ok": true}
+{"partition": "tp8", "op": "all_gather", "bytes": 8192, "ranks": 8, "t1_ms": 0.6860181883287927, "tK_ms": 1.3399983756244183, "per_op_us": 10.21844042649415, "ok": true}
+{"partition": "tp8", "op": "all_gather", "bytes": 65536, "ranks": 8, "t1_ms": 1.1094056923563282, "tK_ms": 2.1870582558525107, "per_op_us": 16.83832130462785, "ok": true}
+{"partition": "tp8", "op": "all_gather", "bytes": 4194304, "ranks": 8, "t1_ms": 2.0059294998645782, "tK_ms": 17.30123289938395, "per_op_us": 238.9891156174902, "ok": true}
+{"partition": "tp8", "op": "all_to_all", "bytes": 16384, "ranks": 8, "t1_ms": 0.8975597952182094, "tK_ms": 1.6683921722384791, "per_op_us": 12.044255890941715, "ok": true}
+{"partition": "tp8", "op": "all_to_all", "bytes": 131072, "ranks": 8, "t1_ms": 0.6551473750732839, "tK_ms": 1.4047417362841468, "per_op_us": 11.712411893919732, "ok": true}
+{"partition": "tp8", "op": "all_to_all", "bytes": 8388608, "ranks": 8, "t1_ms": 1.1280830716714263, "tK_ms": 14.007705139617125, "per_op_us": 201.24409481165154, "ok": true}
+{"partition": "tp8", "op": "reduce_scatter", "bytes": 131072, "ranks": 8, "t1_ms": 0.9349438323018452, "tK_ms": 2.6247534163606665, "per_op_us": 26.40327475091908, "ok": true}
+{"partition": "tp8", "op": "reduce_scatter", "bytes": 1048576, "ranks": 8, "t1_ms": 0.7295417560574909, "tK_ms": 3.053282500089457, "per_op_us": 36.308449125499465, "ok": true}

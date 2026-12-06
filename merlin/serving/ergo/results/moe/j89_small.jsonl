@@ -1,0 +1,8 @@
+{"op": "router_ergo_nki", "T": 1, "pipelined_us": {"1": 105.1, "8": 184.0, "32": 536.7}, "per_run_us": 13.92}
+{"op": "router_ergo_nki", "T": 8, "pipelined_us": {"1": 497.6, "8": 193.7, "32": 550.5}, "per_run_us": 1.7}
+{"op": "router_ergo_nki", "T": 32, "pipelined_us": {"1": 94.0, "8": 192.5, "32": 581.1}, "per_run_us": 15.71}
+{"op": "router_ergo_nki", "T": 64, "pipelined_us": {"1": 100.9, "8": 200.7, "32": 602.3}, "per_run_us": 16.17}
+{"op": "router_ergo_nki", "T": 128, "pipelined_us": {"1": 96.1, "8": 193.9, "32": 645.9}, "per_run_us": 17.73}
+{"op": "route_finish", "T": 1, "RC": 4, "valid": 1, "pipelined_us": {"1": 122.3, "8": 227.2, "32": 772.1}, "per_run_us": 20.96}
+{"op": "route_finish", "T": 32, "RC": 128, "valid": 48, "pipelined_us": {"1": 96.5, "8": 389.8, "32": 1251.5}, "per_run_us": 37.26}
+{"op": "route_finish", "T": 64, "RC": 128, "valid": 96, "pipelined_us": {"1": 97.7, "8": 372.9, "32": 1288.1}, "per_run_us": 38.4}

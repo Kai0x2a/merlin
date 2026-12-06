@@ -1,0 +1,70 @@
+INFO 12-03 00:21:45 [__init__.py:52] Available plugins for group vllm.platform_plugins:
+INFO 12-03 00:21:45 [__init__.py:54] - neuron -> vllm_neuron:register
+INFO 12-03 00:21:45 [__init__.py:57] All plugins in this group will be loaded. Set `VLLM_PLUGINS` to control which plugins to load.
+INFO 12-03 00:21:45 [__init__.py:272] Platform plugin neuron is activated
+2026-12-03 00:21:45,908 - INFO - port_hold_patch.py:228 - Port-hold patch applied (EADDRINUSE file-rendezvous)
+2026-12-03 00:21:46,235 - INFO - complex_decomposition.py:119 - Registered ComplexTensor new_full rule.
+2026-Dec-03 00:21:46.272372  2308:2308   WARN   NRT:nrt_config_parse_init_config            Setting NEURON_RT_XU_COMPUTE_MAX_QUEUED_REQUESTS > 63 is not supported. Continuing execution by setting it to 63.
+weights built + on device in 0.1 s
+weights built + on device in 0.1 s
+2026-12-03 00:21:54,183 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[])
+2026-12-03 00:21:54,183 - INFO - aliasing_analysis.py:745 - Mutated inputs: [], Explicit outputs: 1
+2026-12-03 00:21:54,858 - INFO - backend.py:478 - Detected collective operation: all_reduce.default
+{"region": "embed", "step": 1, "rel_err": 0.0}
+2026-12-03 00:21:57,552 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[AliasInfo(parameter_number=8, parameter_index=[], output_index=0), AliasInfo(parameter_number=10, parameter_index=[], output_index=1), AliasInfo(parameter_number=15, parameter_index=[], output_index=2)])
+2026-12-03 00:21:57,552 - INFO - aliasing_analysis.py:745 - Mutated inputs: [8, 10, 15], Explicit outputs: 1
+2026-12-03 00:21:57,727 - INFO - backend.py:478 - Detected collective operation: all_reduce.default
+2026-12-03 00:22:02,427 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[AliasInfo(parameter_number=8, parameter_index=[], output_index=0), AliasInfo(parameter_number=10, parameter_index=[], output_index=1), AliasInfo(parameter_number=15, parameter_index=[], output_index=2)])
+2026-12-03 00:22:02,427 - INFO - aliasing_analysis.py:745 - Mutated inputs: [8, 10, 15], Explicit outputs: 1
+2026-12-03 00:22:02,587 - INFO - backend.py:478 - Detected collective operation: all_reduce.default
+2026-12-03 00:22:06,540 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[])
+2026-12-03 00:22:06,540 - INFO - aliasing_analysis.py:745 - Mutated inputs: [], Explicit outputs: 1
+2026-12-03 00:22:06,625 - INFO - backend.py:478 - Detected collective operation: all_reduce.default
+{"region": "layer0", "step": 1, "kind": "prefill", "rel_err": 0.0036399709060788155, "attn_rel_err": 0.004313031677156687, "kpool_rel_err": 0.0027573485858738422}
+2026-12-03 00:22:10,344 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[])
+2026-12-03 00:22:10,344 - INFO - aliasing_analysis.py:745 - Mutated inputs: [], Explicit outputs: 1
+2026-12-03 00:22:10,735 - INFO - backend.py:478 - Detected collective operation: all_reduce.default
+{"region": "layer1", "step": 1, "kind": "prefill", "rel_err": 0.020244231447577477, "attn_rel_err": 0.0027938138227909803, "kpool_rel_err": 0.0027636245358735323}
+{"region": "layer2", "step": 1, "kind": "prefill", "rel_err": 0.01813262701034546, "attn_rel_err": 0.0023462867829948664, "kpool_rel_err": 0.002751481719315052}
+2026-12-03 00:22:19,500 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[AliasInfo(parameter_number=6, parameter_index=[], output_index=0), AliasInfo(parameter_number=8, parameter_index=[], output_index=1), AliasInfo(parameter_number=13, parameter_index=[], output_index=2)])
+2026-12-03 00:22:19,501 - INFO - aliasing_analysis.py:745 - Mutated inputs: [6, 8, 13], Explicit outputs: 1
+2026-12-03 00:22:19,616 - INFO - backend.py:478 - Detected collective operation: all_reduce.default
+2026-12-03 00:22:23,415 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[AliasInfo(parameter_number=6, parameter_index=[], output_index=0), AliasInfo(parameter_number=8, parameter_index=[], output_index=1), AliasInfo(parameter_number=13, parameter_index=[], output_index=2)])
+2026-12-03 00:22:23,415 - INFO - aliasing_analysis.py:745 - Mutated inputs: [6, 8, 13], Explicit outputs: 1
+2026-12-03 00:22:23,590 - INFO - backend.py:478 - Detected collective operation: all_reduce.default
+{"region": "layer3", "step": 1, "kind": "prefill", "rel_err": 0.02332884818315506, "attn_rel_err": 0.0023180756252259016, "kpool_rel_err": 0.0027971630915999413}
+2026-12-03 00:22:27,767 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[])
+2026-12-03 00:22:27,767 - INFO - aliasing_analysis.py:745 - Mutated inputs: [], Explicit outputs: 1
+2026-12-03 00:22:27,841 - INFO - backend.py:478 - Detected collective operation: all_gather_into_tensor.default
+{"region": "head", "step": 1, "device": [2057, 2258], "cpu": [2057, 2258]}
+2026-12-03 00:22:31,105 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[])
+2026-12-03 00:22:31,105 - INFO - aliasing_analysis.py:745 - Mutated inputs: [], Explicit outputs: 1
+2026-12-03 00:22:31,141 - INFO - backend.py:478 - Detected collective operation: all_reduce.default
+{"region": "embed", "step": 2, "rel_err": 0.0}
+2026-12-03 00:22:34,467 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[AliasInfo(parameter_number=8, parameter_index=[], output_index=0), AliasInfo(parameter_number=10, parameter_index=[], output_index=1), AliasInfo(parameter_number=15, parameter_index=[], output_index=2)])
+2026-12-03 00:22:34,467 - INFO - aliasing_analysis.py:745 - Mutated inputs: [8, 10, 15], Explicit outputs: 1
+2026-12-03 00:22:34,693 - INFO - backend.py:478 - Detected collective operation: all_reduce.default
+2026-12-03 00:22:40,313 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[])
+2026-12-03 00:22:40,314 - INFO - aliasing_analysis.py:745 - Mutated inputs: [], Explicit outputs: 1
+2026-12-03 00:22:40,384 - INFO - backend.py:478 - Detected collective operation: all_reduce.default
+{"region": "layer0", "step": 2, "kind": "decode", "rel_err": 0.0033078647684305906, "attn_rel_err": 0.004736139439046383, "kpool_rel_err": 0.002757231704890728}
+2026-12-03 00:22:43,882 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[])
+2026-12-03 00:22:43,882 - INFO - aliasing_analysis.py:745 - Mutated inputs: [], Explicit outputs: 1
+2026-12-03 00:22:44,219 - INFO - backend.py:478 - Detected collective operation: all_reduce.default
+{"region": "layer1", "step": 2, "kind": "decode", "rel_err": 0.0033366249408572912, "attn_rel_err": 0.0031117992475628853, "kpool_rel_err": 0.0027636562008410692}
+{"region": "layer2", "step": 2, "kind": "decode", "rel_err": 0.0031499702017754316, "attn_rel_err": 0.0025457933079451323, "kpool_rel_err": 0.0027510803192853928}
+2026-12-03 00:22:51,906 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[AliasInfo(parameter_number=6, parameter_index=[], output_index=0), AliasInfo(parameter_number=8, parameter_index=[], output_index=1), AliasInfo(parameter_number=13, parameter_index=[], output_index=2)])
+2026-12-03 00:22:51,906 - INFO - aliasing_analysis.py:745 - Mutated inputs: [6, 8, 13], Explicit outputs: 1
+2026-12-03 00:22:52,068 - INFO - backend.py:478 - Detected collective operation: all_reduce.default
+{"region": "layer3", "step": 2, "kind": "decode", "rel_err": 0.002928760601207614, "attn_rel_err": 0.002083882223814726, "kpool_rel_err": 0.0027969013899564743}
+2026-12-03 00:22:55,791 - INFO - aliasing_analysis.py:744 - AliasingInfo (post-AOT order) = AliasingInfo(aliases=[])
+2026-12-03 00:22:55,791 - INFO - aliasing_analysis.py:745 - Mutated inputs: [], Explicit outputs: 1
+2026-12-03 00:22:55,820 - INFO - backend.py:478 - Detected collective operation: all_gather_into_tensor.default
+{"region": "head", "step": 2, "device": [1162, 451], "cpu": [1162, 451]}
+{"region": "embed", "step": 3, "rel_err": 0.0}
+{"region": "layer0", "step": 3, "kind": "decode", "rel_err": 0.003376794746145606, "attn_rel_err": 0.004737810231745243, "kpool_rel_err": 0.0027582684997469187}
+{"region": "layer1", "step": 3, "kind": "decode", "rel_err": 0.003373201470822096, "attn_rel_err": 0.002692441688850522, "kpool_rel_err": 0.002763543976470828}
+{"region": "layer2", "step": 3, "kind": "decode", "rel_err": 0.003149589290842414, "attn_rel_err": 0.002322402084246278, "kpool_rel_err": 0.0027521029114723206}
+{"region": "layer3", "step": 3, "kind": "decode", "rel_err": 0.0028792081866413355, "attn_rel_err": 0.0023403079248964787, "kpool_rel_err": 0.0027976033743470907}
+{"region": "head", "step": 3, "device": [2707, 3022], "cpu": [2707, 3022]}
+{"summary": true, "worst_rel_err": 0.02332884818315506, "tol": 0.03}

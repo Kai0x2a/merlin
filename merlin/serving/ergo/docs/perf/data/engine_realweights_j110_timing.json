@@ -1,0 +1,125 @@
+{
+ "prefill": {
+  "rows": 1024,
+  "seqs": 3,
+  "regions": {
+   "embed": {
+    "n": 5,
+    "median_ms": 9.821658954024315,
+    "per_step": 1
+   },
+   "attn_local_pre": {
+    "n": 45,
+    "median_ms": 1.6025810036808252,
+    "per_step": 9
+   },
+   "ffn_dense": {
+    "n": 5,
+    "median_ms": 3.6452438216656446,
+    "per_step": 1
+   },
+   "ffn_moe": {
+    "n": 15,
+    "median_ms": 58.79637016914785,
+    "per_step": 3
+   },
+   "attn_global_pre": {
+    "n": 15,
+    "median_ms": 1.7158780246973038,
+    "per_step": 3
+   },
+   "head": {
+    "n": 5,
+    "median_ms": 2.5299820117652416,
+    "per_step": 1
+   }
+  },
+  "step_ms": 234.70687703229487,
+  "step_ms_all": [
+   234.71,
+   250.88,
+   240.83,
+   232.29,
+   228.03
+  ]
+ },
+ "decode": {
+  "rows": 1,
+  "seqs": 1,
+  "regions": {
+   "embed": {
+    "n": 5,
+    "median_ms": 1.692953985184431,
+    "per_step": 1
+   },
+   "attn_local_dec": {
+    "n": 15,
+    "median_ms": 1.1379590723663568,
+    "per_step": 3
+   },
+   "ffn_dense": {
+    "n": 5,
+    "median_ms": 1.4871801249682903,
+    "per_step": 1
+   },
+   "ffn_moe": {
+    "n": 15,
+    "median_ms": 12.301846873015165,
+    "per_step": 3
+   },
+   "attn_global_dec": {
+    "n": 5,
+    "median_ms": 1.416100189089775,
+    "per_step": 1
+   },
+   "head": {
+    "n": 5,
+    "median_ms": 2.4011239875108004,
+    "per_step": 1
+   }
+  },
+  "step_ms": 48.755042953416705,
+  "step_ms_all": [
+   52.54,
+   49.46,
+   43.85,
+   42.27,
+   48.76
+  ]
+ },
+ "meta": {
+  "layers": 4,
+  "world": 8,
+  "cores": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7
+  ],
+  "layout": {
+   "name": "bringup-tp8-ep8",
+   "replicas": 1,
+   "attn_tp": 8,
+   "attn_cp": 1,
+   "attn_dp": 1,
+   "moe_ep": 8,
+   "moe_tp": 1,
+   "dense_tp": 8,
+   "lm_tp": 8,
+   "cores": 8,
+   "global_cp_over_dp": false,
+   "moe_dispatch": "all_gather",
+   "embed_on_host": false,
+   "kv_split": false,
+   "block_layers": 1,
+   "rank_map": "linear",
+   "moe_cells": "linear",
+   "notes": ""
+  },
+  "note": "v0 torch-op regions (no NKI kernels yet); MoE computes every local expert densely"
+ }
+}

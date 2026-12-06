@@ -1,0 +1,179 @@
+"""Warm-up planning (ergo/neuron/engine/warmup.py), CPU only: the cases' batches are valid StepBatches, v0_shape_key
+matches the launch shapes NeuronOps.begin builds, duplicates are folded, and run_warmup drives an engine (CPU eager
+regions: no compile, checks the control flow and the report)."""
+
+import torch
+
+from merlin.serving.ergo.neuron.engine import warmup as WU
+from merlin.serving.ergo.neuron.engine.batch import window_first_page
+from merlin.serving.ergo.neuron.engine.layout import LayoutConfig
+from merlin.serving.ergo.service import settings as S
+from merlin.serving.ergo.tests.test_engine_weights import small_cfg
+
+LAY = LayoutConfig(name="t8", replicas=1, attn_tp=8, attn_dp=1, moe_ep=8, dense_tp=8, lm_tp=8, cores=8)
+
+
+def _prof(**kw):
+    from dataclasses import replace
+
+    return replace(S.PROFILES["STUB"], global_pages=40, local_pages=24, prefill_chunk=512, max_decode_rows=8,
+                   max_context=4096, **kw)
+
+
+def test_plan_and_batches_valid():
+    cases, summ = WU.plan(_prof())
+    assert summ["cases"] == len(cases) and summ["full_coverage_cases"] >= len(cases)
+    assert summ["ctx"] == [512, 1024, 2048, 4096]
+    labels = [c["label"] for c in cases]
+    assert "decode-B1-n1-ctx512" in labels and "decode-B8-n1-ctx512" in labels  # decode buckets 1 / 8: other graphs
+    for j, c in enumerate(cases):
+        b = WU.make_batch(c, j, 2, 40, 24)
+        assert len(b.seqs) == 2 * c["B"]
+        for s in b.seqs:
+            assert s.end == c["ctx"] and s.n == c["n"]
+            assert len(s.gpages) * 128 >= s.end
+            assert s.lbase == window_first_page(s.start)
+            assert s.lbase + len(s.lpages) - 1 == (s.end - 1) // 128
+            assert max(s.gpages) < 39 and max(s.lpages) < 23  # never the scratch page
+        for s in WU.make_batch(c, j, 4, 40, 24, cp=4).seqs:  # CP: page j on stripe j % 4, local id < 39
+            assert all(G % 4 == k % 4 and G // 4 < 39 for k, G in enumerate(s.gpages))
+
+
+def test_v0_shape_key_matches_neuron_ops_begin():
+    from merlin.serving.ergo.neuron.engine.model import Step
+    from merlin.serving.ergo.neuron.engine.neuron_ops import Coll, NeuronOps, bucket
+    from merlin.serving.ergo.neuron.engine.synth import Synth
+
+    cfg = small_cfg()
+    ops = NeuronOps(cfg, LAY, 0, Synth(cfg, 0), 40, 24, Coll({}), torch.device("cpu"), log=lambda *a: None)
+    cases, _ = WU.plan(_prof())
+    for c in cases:
+        b = WU.make_batch(c, 0, 1, 40, 24)
+        spans, r = [], 0
+        for s in b.seqs:
+            spans.append((r, r + s.n))
+            r += s.n
+        ops.begin(Step(b, b.seqs, spans, {0: ops}), bucket(r))
+        (att, R, Ts) = WU.v0_shape_key(c)
+        (ln,) = ops.launches
+        gk = ln["idx"]["global"][6].shape[1]
+        lk = ln["idx"]["local"][6].shape[1]
+        if c["n"] == 1:
+            assert att == ("dec", ln["B"], gk, lk), c
+        else:
+            assert att == ("pre", 1, ln["Tq"], gk, lk), c
+        assert R == bucket(r)
+
+
+def test_run_warmup_cpu_engine():
+    from merlin.serving.ergo.neuron.engine.model import ErgoEngine
+    from merlin.serving.ergo.neuron.engine.neuron_ops import Coll, NeuronOps
+    from merlin.serving.ergo.neuron.engine.synth import Synth
+
+    cfg = small_cfg()
+    coll = Coll({k: None for k in ("attn_tp", "attn_dp", "global_cp", "dense_tp", "lm_tp", "moe_ep", "world")})
+    ops = NeuronOps(cfg, LAY, 0, Synth(cfg, 0), 40, 24, coll, torch.device("cpu"), log=lambda *a: None)
+    eng = ErgoEngine(cfg, LAY, ops, {0: ops}, groups=[0])
+    cases, _ = WU.plan(_prof(), ctx=[512, 1024], chunks=[128], decode_buckets=[1])  # (one process: B 1 only)
+    rep = WU.run_warmup(eng, cases, 0, 1, 1, 40, 24, precompile=True, log=lambda *a: None)
+    assert [x["case"] for x in rep["per_case"]] == [c["label"] for c in cases]
+    assert rep["graphs"] == [] and not rep["phase_a_errors"]
+    assert all(float(K.abs().sum()) == 0 for K, V in ops.pools.values())  # reset after warm-up
+
+
+def test_sp_prefill_cases():
+    """sp_prefill on a CP engine: warm-up cases of one request split over the groups (n rows per group)."""
+    from types import SimpleNamespace
+
+    cases, _ = WU.plan(_prof(sp_prefill=True), SimpleNamespace(cp=4), groups=4)
+    sp = [c for c in cases if c["kind"] == "sp_prefill"]
+    assert sp and all(4 * c["n"] <= c["ctx"] for c in sp)
+    assert not [c for c in WU.plan(_prof(sp_prefill=True), None, groups=4)[0] if c["kind"] == "sp_prefill"]
+    for j, c in enumerate(sp):
+        b = WU.make_batch(c, j, 4, 40, 24, cp=4)
+        assert [s.group for s in b.seqs] == [0, 1, 2, 3] and {s.rid for s in b.seqs} == {0}
+        assert b.seqs[-1].end == c["ctx"] and [s.sample for s in b.seqs] == [False] * 3 + [True]
+        for a, s in zip(b.seqs, b.seqs[1:]):
+            assert a.end == s.start and s.n == c["n"]
+        for s in b.seqs:  # every group's ring covers the step's window
+            assert s.lbase == window_first_page(b.seqs[0].start)
+            assert s.lbase + len(s.lpages) - 1 == (c["ctx"] - 1) // 128
+            assert len(s.gpages) * 128 >= s.end
+
+
+def test_cp_decode_real_row_buckets_warmed():
+    """CP decode attends only the real rows (cp_attn._part_shape): warm-up compiles the Br shapes a real step hits,
+    one row in one group (C1 / a lone request: j204 / j206 compiled it on demand, 41 s / 175 s) and rows in every
+    group; rows in 2-3 groups compile on first use (the uc-c32 warm-up ran out of NEFF HBM at 129 cases)."""
+    import functools
+    import types
+
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+
+    fake = types.SimpleNamespace(cp=4, dp=4, options={"block": 16, "moe_impl": "torch"})
+    ops = types.SimpleNamespace(cp=4, shape_key=functools.partial(NeuronOps.shape_key, fake),
+                                warmup_ctx=functools.partial(NeuronOps.warmup_ctx, fake))
+    prof = S.PROFILES["C1"]
+    cases, _ = WU.plan(prof, ops, max_context=4096, groups=4)
+    dec = [c for c in cases if c["kind"] == "decode" and c["ctx"] <= 4096]
+    brs = {eval(c["key"])[0][-1] for c in dec}
+    assert brs == {1, 4}, brs  # Br 1 (one row) or Bt = cp x decode bucket(B) = 4 (B 1 bucket 1)
+    one = [c for c in dec if c.get("ng") == 1][0]
+    b = WU.make_batch(one, 1, 4, 64, 64, cp=4)
+    assert {s.group for s in b.seqs} == {0} and len(b.seqs) == one["B"]
+
+
+def test_warmup_plan_bounded():
+    """The warm-up stays within the warm-up context and the hard cap (uc-c32: 129 cases, NEFF Allocation Failure; the
+    long single-row decodes past it compile on first use)."""
+    import functools
+    import types
+
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+
+    fake = types.SimpleNamespace(cp=4, dp=4, options={"block": 16, "moe_impl": "torch"})
+    ops = types.SimpleNamespace(cp=4, shape_key=functools.partial(NeuronOps.shape_key, fake),
+                                warmup_ctx=functools.partial(NeuronOps.warmup_ctx, fake))
+    cases, _ = WU.plan(S.PROFILES["C1"], ops, max_context=16384, groups=4)
+    assert not [c for c in cases if c["ctx"] > 16384]
+    fake.options["cp_fixed_pages"] = 2048  # the C32 / C1 default: one decode page table whatever the context
+    fake.ns = 4
+    ops.warmup_ctx_cp = functools.partial(NeuronOps.warmup_ctx_cp, fake)
+    cases, summ = WU.plan(S.PROFILES["C32"], ops, max_context=16384, groups=4)
+    assert len(cases) <= summ["cap"] and summ["cap"] <= 60, (len(cases), summ)
+    assert {c["B"] for c in cases if c["kind"] == "decode"} == {1, S.PROFILES["C32"].max_decode_rows}
+    assert {c["n"] for c in cases if c["kind"] == "sp_prefill"} <= {S.PROFILES["C32"].prefill_chunk}
+    print("C32 warm-up cases", len(cases), summ["raw_cases"])
+    b = WU.make_batch(WU.case("decode", 1, 1, 1048576, 1), 1, 4, 2050, 64, cp=4)  # (a 1M single-row batch)
+    assert len(b.seqs) == 1 and len(b.seqs[0].gpages) == 8192
+
+
+def test_gated_split_warms_past_gate_chunk_buckets():
+    """Gated KV split (engine2, j458: SP steps past the 256k gate compiled on demand at each new split chunk bucket):
+    shape_key models the rep / spl parts' chunk sizes as prefill_index does, the CP plan keeps one SP case per split
+    chunk bucket past the gate, and make_batch's page ids pass the owner-page key check on both sides of the gate."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.neuron.engine import cp_attn as CPA
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+    from merlin.serving.ergo.neuron.engine.stripes import StripeMap
+
+    sm = StripeMap(4, 3899, 2, 262144 // 128, 3131)  # v1cpsg8-c32-like: cp 4, 8 stripes, gate 256k
+    ops = SimpleNamespace(cp=4, dp=4, ns=8, smap=sm, options={"cp_fixed_pages": 2048, "moe_prefill": "nki2"})
+    ops.shape_key = NeuronOps.shape_key.__get__(ops)
+    ops.shape_parts = NeuronOps.shape_parts.__get__(ops)
+    prof = replace(S.PROFILES["STUB"], global_pages=3899, local_pages=127, prefill_chunk=1024, max_decode_rows=8,
+                   max_context=1048576, sp_prefill=True)
+    cases, summ = WU.plan(prof, ops=ops, groups=4)
+    assert len(cases) <= summ["cap"] and not summ["capped"]
+    past = [c for c in cases if c["ctx"] > 262144]  # (SP steps share the prefill steps' CP regions: shape_parts)
+    spl_c = sorted({p[3] for c in past for p in ops.shape_parts(c) if p[0] == "cpcs"})
+    want = [C for C in (4, 8, 16, 32, 64, 128, 256) if C <= CPA.FLAT_PAGES]
+    assert spl_c == want, (spl_c, [c["label"] for c in past])
+    sp_step = WU.case("sp_prefill", 1, 1024, 262144 + 3 * 16384)  # a j458 SP step past the gate: covered
+    assert {repr(x) for x in ops.shape_parts(sp_step)} <= {repr(x) for c in cases for x in ops.shape_parts(c)}
+    for c in past[:2] + [x for x in cases if x["kind"] != "sp_prefill"][:2]:
+        for s in WU.make_batch(c, 1, 4, 3900, 128, cp=8, smap=sm).seqs:
+            for j, G in enumerate(s.gpages):
+                sm.check_page(j, G)

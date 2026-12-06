@@ -1,0 +1,175 @@
+{
+ "prefill": {
+  "rows": 188,
+  "seqs": 3,
+  "regions": {
+   "embed": {
+    "n": 2,
+    "median_ms": 228.71400811709464,
+    "per_step": 1
+   },
+   "attn_local_pre": {
+    "n": 96,
+    "median_ms": 5.681510083377361,
+    "per_step": 48
+   },
+   "ffn_dense": {
+    "n": 2,
+    "median_ms": 19.80067603290081,
+    "per_step": 1
+   },
+   "ffn_moe": {
+    "n": 126,
+    "median_ms": 19.118488067761064,
+    "per_step": 63
+   },
+   "attn_global_pre": {
+    "n": 32,
+    "median_ms": 4.296957980841398,
+    "per_step": 16
+   },
+   "head": {
+    "n": 2,
+    "median_ms": 3.121078945696354,
+    "per_step": 1
+   }
+  },
+  "step_ms": 1041.225781198591,
+  "step_ms_all": [
+   1031.49,
+   1041.23
+  ]
+ },
+ "decode": {
+  "rows": 3,
+  "seqs": 3,
+  "regions": {
+   "embed": {
+    "n": 2,
+    "median_ms": 136.9144688360393,
+    "per_step": 1
+   },
+   "attn_local_dec": {
+    "n": 96,
+    "median_ms": 1.1785861570388079,
+    "per_step": 48
+   },
+   "ffn_dense": {
+    "n": 2,
+    "median_ms": 2.1647349931299686,
+    "per_step": 1
+   },
+   "ffn_moe": {
+    "n": 126,
+    "median_ms": 3.0733870808035135,
+    "per_step": 63
+   },
+   "attn_global_dec": {
+    "n": 32,
+    "median_ms": 1.1463467963039875,
+    "per_step": 16
+   },
+   "head": {
+    "n": 2,
+    "median_ms": 1.0481129866093397,
+    "per_step": 1
+   }
+  },
+  "step_ms": 919.5853359997272,
+  "step_ms_all": [
+   719.84,
+   919.59
+  ]
+ },
+ "meta": {
+  "layers": 4,
+  "world": 64,
+  "cores": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   15,
+   16,
+   17,
+   18,
+   19,
+   20,
+   21,
+   22,
+   23,
+   24,
+   25,
+   26,
+   27,
+   28,
+   29,
+   30,
+   31,
+   32,
+   33,
+   34,
+   35,
+   36,
+   37,
+   38,
+   39,
+   40,
+   41,
+   42,
+   43,
+   44,
+   45,
+   46,
+   47,
+   48,
+   49,
+   50,
+   51,
+   52,
+   53,
+   54,
+   55,
+   56,
+   57,
+   58,
+   59,
+   60,
+   61,
+   62,
+   63
+  ],
+  "layout": {
+   "name": "v1lite-c32",
+   "replicas": 1,
+   "attn_tp": 16,
+   "attn_cp": 1,
+   "attn_dp": 4,
+   "moe_ep": 64,
+   "moe_tp": 1,
+   "dense_tp": 64,
+   "lm_tp": 64,
+   "cores": 64,
+   "global_cp_over_dp": false,
+   "moe_dispatch": "all_gather",
+   "embed_on_host": false,
+   "kv_split": false,
+   "block_layers": 1,
+   "rank_map": "linear",
+   "moe_cells": "linear",
+   "notes": "v1 sharding, no CP / KV split (seed engine)"
+  },
+  "note": "v0 torch-op regions (no NKI kernels yet); MoE computes every local expert densely"
+ }
+}

@@ -1,0 +1,14 @@
+{"op": "router_nki", "T": 1, "latency_ms": 0.22842304315418005, "pipelined_ms": 0.12211753986775875, "device_ms": 0.12211753986775875}
+{"op": "router_torch", "T": 1, "latency_ms": 0.18879701383411884, "pipelined_ms": 0.1042871386744082, "device_ms": 0.1042871386744082}
+{"op": "router_nki", "T": 8, "latency_ms": 0.2943440340459347, "pipelined_ms": 0.16914236126467586, "device_ms": 0.16914236126467586}
+{"op": "router_torch", "T": 8, "latency_ms": 0.3348885220475495, "pipelined_ms": 0.20174545934423804, "device_ms": 0.20174545934423804}
+{"op": "router_nki", "T": 32, "latency_ms": 0.2498890389688313, "pipelined_ms": 0.12938106199726462, "device_ms": 0.12938106199726462}
+{"op": "router_torch", "T": 32, "latency_ms": 0.24483795277774334, "pipelined_ms": 0.130705579649657, "device_ms": 0.130705579649657}
+{"op": "router_nki", "T": 64, "latency_ms": 0.26983098359778523, "pipelined_ms": 0.1613907190039754, "device_ms": 0.1613907190039754}
+{"op": "router_torch", "T": 64, "latency_ms": 0.2746949903666973, "pipelined_ms": 0.16398997977375984, "device_ms": 0.16398997977375984}
+{"op": "router_nki", "T": 128, "latency_ms": 0.25682756677269936, "pipelined_ms": 0.13395151821896434, "device_ms": 0.13395151821896434}
+{"op": "router_torch", "T": 128, "latency_ms": 0.3368679899722338, "pipelined_ms": 0.3296817000955343, "device_ms": 0.3296817000955343}
+{"op": "combine", "T": 1, "R": 8, "latency_ms": 0.21766102872788906, "pipelined_ms": 0.10866898111999035, "device_ms": 0.10866898111999035}
+{"op": "combine", "T": 8, "R": 64, "latency_ms": 0.5027285078540444, "pipelined_ms": 0.2518625184893608, "device_ms": 0.2518625184893608}
+{"op": "combine", "T": 32, "R": 256, "latency_ms": 0.9147649980150163, "pipelined_ms": 0.6428451999090612, "device_ms": 0.6428451999090612}
+{"op": "combine", "T": 128, "R": 1024, "latency_ms": 2.3899159859865904, "pipelined_ms": 2.1037494391202927, "device_ms": 2.1037494391202927}

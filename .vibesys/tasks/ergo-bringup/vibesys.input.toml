@@ -1,0 +1,35 @@
+version = "0.1"
+backends = ["trainium"]
+
+[environment]
+needs = ["neuron", "mounts"]
+
+[agent]
+domain = "llm-serving"
+
+[accuracy]
+command = ["python", "${PROJECT_ROOT}/.vibesys/tasks/ergo-bringup/evaluator/check.py"]
+timeout_seconds = 3600
+
+[benchmark]
+command = ["python", "${PROJECT_ROOT}/.vibesys/tasks/ergo-bringup/evaluator/bench.py"]
+timeout_seconds = 1800
+
+[benchmark.result]
+json_argument = "--output-json"
+metric = "smoke_kernel_ms"
+
+[workspace]
+unread = ["logs", "evidence"]
+
+[catalogue]
+domain = "llm-serving"
+
+[catalogue.hardware]
+accelerator = "AWS Trainium2"
+count = 16
+vendor = "aws"
+
+[catalogue.model]
+name = "Ergo"
+maker = "amazon"

@@ -1,0 +1,161 @@
+"""NeuronOps region bodies (the device v0 engine) run eagerly on CPU at world 1 against RefOps on the same synthetic
+weights: catches indexing / masking / sharding mistakes before device time."""
+
+from __future__ import annotations
+
+import random
+from dataclasses import replace
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+
+@pytest.mark.parametrize("mm", ["float32", "bfloat16"])
+def test_neuron_ops_match_refops_on_cpu(mm):
+    from merlin.serving.ergo.neuron.engine.layout import LayoutConfig
+    from merlin.serving.ergo.neuron.engine.model import ErgoEngine, KVPools, RefOps
+    from merlin.serving.ergo.neuron.engine.neuron_ops import Coll, NeuronOps
+    from merlin.serving.ergo.neuron.engine.synth import Synth, reference_from_synth
+    from merlin.serving.ergo.reference.config import tiny_config
+    from merlin.serving.ergo.service import settings as S
+    from merlin.serving.ergo.service.scheduler import Scheduler
+
+    cfg = tiny_config(local_attention_window=512, num_hidden_layers=4, vocab_size=1024)
+    lay = LayoutConfig(name="cpu1", replicas=1, attn_tp=1, attn_dp=1, moe_ep=1, dense_tp=1, lm_tp=1, cores=1)
+    synth = Synth(cfg, seed=3)
+    coll = Coll({k: None for k in ("attn_tp", "dense_tp", "lm_tp", "moe_ep", "world")})
+    ops = NeuronOps(cfg, lay, 0, synth, 32, 32, coll, torch.device("cpu"), log=lambda *a: None,
+                    mm_dtype=getattr(torch, mm))
+    dev = ErgoEngine(cfg, lay, ops, {0: ops}, groups=[0])
+    refm = reference_from_synth(synth)
+    ref = ErgoEngine(cfg, lay, RefOps(refm), {0: KVPools(cfg, 32, 32, cfg.num_key_value_heads, torch.float32)},
+                     groups=[0])
+    dev.keep_hidden = ref.keep_hidden = True
+    prof = replace(S.PROFILES["STUB"], global_pages=31, local_pages=31, max_seqs=3, prefill_chunk=512,
+                   max_decode_rows=4, max_context=4096)
+    sched = Scheduler(prof, 1)
+    rng = random.Random(0)
+    for rid, n in enumerate((700, 90, 1100)):
+        sched.add(rid, [rng.randrange(3, cfg.vocab_size) for _ in range(n)], 4, ignore_eos=True)
+    steps = 0
+    while (b := sched.schedule()) is not None:
+        dev.last_hidden = ref.last_hidden = None
+        td, tr = dev.forward(b), ref.forward(b)
+        if ref.last_hidden is None:
+            sched.complete(b, tr)
+            continue
+        rel = ((dev.last_hidden - ref.last_hidden).norm(dim=-1) / ref.last_hidden.norm(dim=-1)).max()
+        assert rel < (1e-4 if mm == "float32" else 5e-2), (b.step, b.kind, float(rel))
+        if mm == "float32":
+            assert td == tr, (b.step, td, tr)
+        sched.complete(b, tr)
+        steps += 1
+    assert steps > 4
+
+
+def test_gate_coefs_exact():
+    """_gate with the load-time coefficients (ERGO_GATE_PRE) is bit-identical to computing them in the region."""
+    from merlin.serving.ergo.neuron.engine.neuron_ops import _gate, gate_coefs
+
+    g = torch.Generator().manual_seed(0)
+    w = torch.randn(256, generator=g) * 3
+    for dt in (torch.float32, torch.bfloat16):
+        br, re_ = torch.randn(8, 256, generator=g).to(dt), torch.randn(8, 256, generator=g).to(dt)
+        assert torch.equal(_gate(br, re_, gate_coefs(w)), _gate(br, re_, w))
+
+
+def test_gate_precompute_engine_bit_equal(monkeypatch):
+    """NeuronOps with ERGO_GATE_PRE=1 (norm dict holds [2, H] gate coefficients) gives bit-identical hidden states and
+    tokens to the default (in-region gate math) over prefill and decode steps."""
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+    from merlin.serving.ergo.neuron.engine.layout import LayoutConfig
+    from merlin.serving.ergo.neuron.engine.model import ErgoEngine
+    from merlin.serving.ergo.neuron.engine.synth import Synth
+    from merlin.serving.ergo.reference.config import tiny_config
+    from merlin.serving.ergo.service import settings as S
+    from merlin.serving.ergo.service.scheduler import Scheduler
+
+    cfg = tiny_config(local_attention_window=512, num_hidden_layers=4, vocab_size=1024)
+    lay = LayoutConfig(name="cpu1", replicas=1, attn_tp=1, attn_dp=1, moe_ep=1, dense_tp=1, lm_tp=1, cores=1)
+    engs = []
+    for pre in (False, True):
+        monkeypatch.setattr(NO, "GATE_PRE", pre)
+        coll = NO.Coll({k: None for k in ("attn_tp", "dense_tp", "lm_tp", "moe_ep", "world")})
+        ops = NO.NeuronOps(cfg, lay, 0, Synth(cfg, seed=3), 32, 32, coll, torch.device("cpu"), log=lambda *a: None,
+                           mm_dtype=torch.float32)
+        assert ops.L[1]["n"]["post_attention_residual"].dim() == (2 if pre else 1)
+        e = ErgoEngine(cfg, lay, ops, {0: ops}, groups=[0])
+        e.keep_hidden = True
+        engs.append(e)
+    prof = replace(S.PROFILES["STUB"], global_pages=31, local_pages=31, max_seqs=3, prefill_chunk=512,
+                   max_decode_rows=4, max_context=4096)
+    sched = Scheduler(prof, 1)
+    rng = random.Random(0)
+    for rid, n in enumerate((300, 90)):
+        sched.add(rid, [rng.randrange(3, cfg.vocab_size) for _ in range(n)], 3, ignore_eos=True)
+    steps = 0
+    while (b := sched.schedule()) is not None:
+        for e in engs:
+            e.last_hidden = None
+        t0, t1 = engs[0].forward(b), engs[1].forward(b)
+        assert t0 == t1, (b.step, t0, t1)
+        if engs[0].last_hidden is not None:
+            assert torch.equal(engs[0].last_hidden, engs[1].last_hidden), b.step
+            steps += 1
+        sched.complete(b, t0)
+    assert steps >= 3
+
+
+@pytest.mark.parametrize("fp8,cap_mb", [(False, None), (True, None), (True, 0.05)])
+def test_batched_kv_ops_bitwise(fp8, cap_mb, monkeypatch):
+    """ERGO_KV_BATCH_OPS (engine2, scaffold's host-tier track): batched spill / fill leave the pools and the host store
+    bitwise equal to the per-page run_ops, for a mixed op list (spills, fills, hfree, a page spilled then refilled, a
+    run longer than the largest bucket). fp8: global pools as float8_e4m3fn + fp32 scales (attn's KV8_STORE "f8")."""
+    import copy
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+    from merlin.serving.ergo.neuron.engine.layout import LayoutConfig
+    from merlin.serving.ergo.neuron.engine.synth import Synth
+    from merlin.serving.ergo.reference.config import tiny_config
+
+    cfg = tiny_config(local_attention_window=512, num_hidden_layers=4, vocab_size=1024)
+    lay = LayoutConfig(name="cpu1", replicas=1, attn_tp=1, attn_dp=1, moe_ep=1, dense_tp=1, lm_tp=1, cores=1)
+    coll = NO.Coll({k: None for k in ("attn_tp", "dense_tp", "lm_tp", "moe_ep", "world")})
+    ops_list = [("spill", "g", 3, "a"), ("spill", "g", 5, "b"), ("spill", "l", 2, "c"), ("hfree", "zz"),
+                ("fill", "g", "a", 7), ("fill", "g", "b", 8), ("fill", "l", "c", 9), ("spill", "g", 7, "d"),
+                ("fill", "g", "d", 3)]
+    monkeypatch.setattr(NO, "KV_BATCH_PAGES", (8, 16))  # buckets 8 / 16: the 31-page runs below are cut + padded
+    if cap_mb is not None:  # a byte cap below the buckets (j481: staging held HBM): smaller batches, same bytes
+        monkeypatch.setattr(NO, "KV_BATCH_BYTES", int(cap_mb * 2**20))
+    ops_list += [("spill", "g", p_, f"s{p_}") for p_ in range(31)]
+    ops_list += [("fill", "g", f"s{p_}", 30 - p_) for p_ in range(31)]
+    out = []
+    for batched in (False, True):
+        ops = NO.NeuronOps(cfg, lay, 0, Synth(cfg, seed=3), 32, 32, coll, torch.device("cpu"), log=lambda *a: None)
+        g = torch.Generator().manual_seed(5)
+        for i in ops.pools:
+            if fp8 and ops.L[i]["kind"] == "global":  # E4M3 bytes (no NaN codes) + per-slot scales
+                K, V = ops.pools[i][:2]
+                b8 = [torch.randint(0, 127, K.shape, generator=g, dtype=torch.uint8) | (torch.randint(
+                    0, 2, K.shape, generator=g, dtype=torch.uint8) << 7) for _ in range(2)]
+                ops.pools[i] = tuple(b.view(torch.float8_e4m3fn) for b in b8) + tuple(
+                    torch.rand(K.shape[0], generator=g) for _ in range(2))
+                continue
+            for t in ops.pools[i]:
+                t.copy_(torch.randn(t.shape, generator=g).to(t.dtype))
+        NO.KV_BATCH_OPS = batched
+        try:
+            ops.run_ops(ops_list)
+        finally:
+            NO.KV_BATCH_OPS = False
+        out.append(({i: [t.clone() for t in ops.pools[i]] for i in ops.pools}, copy.deepcopy(ops.host)))
+    (p0, h0), (p1, h1) = out
+    for i in p0:  # (the scratch page - the last one, written by padded rows by design - is not compared)
+        for a, b in zip(p0[i], p1[i]):
+            n = a.shape[0] - NO.PAGE
+            assert a.dtype == b.dtype and torch.equal(a[:n].view(torch.uint8), b[:n].view(torch.uint8)), i
+    assert sorted(h0) == sorted(h1)
+    for k in h0:
+        for la, lb in zip(h0[k], h1[k]):
+            for a, b in zip(la, lb):
+                assert a.dtype == b.dtype and torch.equal(a.view(torch.uint8), b.view(torch.uint8)), k

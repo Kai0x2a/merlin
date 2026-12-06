@@ -1,0 +1,158 @@
+{
+ "j165/long": {
+  "ready_s": 300.1,
+  "configs": [],
+  "answers": [
+   {
+    "name": "v400k_t1",
+    "prompt_tokens": 400065,
+    "text": " 652114.<ctrl100><eos><eos><ctrl1>I'll answer",
+    "ttft_s": 793.6659670791123,
+    "seconds": 1057.536697018193,
+    "cached_tokens": 0,
+    "passed": true,
+    "wall_s": 1057.5
+   },
+   {
+    "name": "v400k_t2",
+    "prompt_tokens": 402443,
+    "text": " 726549.<ctrl100><eos>{\"id\": \"56",
+    "ttft_s": 14.942755685187876,
+    "seconds": 19.957868915051222,
+    "cached_tokens": 400000,
+    "passed": true,
+    "wall_s": 20.0
+   },
+   {
+    "name": "v900k_needle",
+    "prompt_tokens": 899887,
+    "text": " 474730.<ctrl100><eos><eos>{\"stream_delta\":",
+    "ttft_s": 1730.5137583150063,
+    "seconds": 2111.4331242369954,
+    "cached_tokens": 0,
+    "passed": true,
+    "wall_s": 2111.4
+   },
+   {
+    "name": "v900k_passkey",
+    "prompt_tokens": 900125,
+    "text": " 630363.<ctrl100><eos><eos>{\"id\": \"6",
+    "ttft_s": 1784.1958612331655,
+    "seconds": 1789.9240890301298,
+    "cached_tokens": 0,
+    "passed": true,
+    "wall_s": 1789.9
+   }
+  ],
+  "synthetic": null,
+  "reuse_ttft_ratio": 0.0188,
+  "start_failures": null
+ },
+ "j172/c32": {
+  "ready_s": 305.1,
+  "configs": [
+   {
+    "config": {},
+    "set": [],
+    "reset": [
+     200,
+     {
+      "reset": true
+     }
+    ],
+    "case": {
+     "name": "m64k_t1",
+     "prompt_tokens": 64098,
+     "text": " 840169.<ctrl100><eos><eos><ctrl1>I'll respond",
+     "ttft_s": 134.5507379299961,
+     "seconds": 139.0221365459729,
+     "cached_tokens": 0,
+     "passed": true,
+     "wall_s": 139.0,
+     "hbm_core0": {
+      "total": 22.139,
+      "tensors": 20.606,
+      "model_code": 0.117,
+      "model_shared_scratchpad": 1.062,
+      "dma_rings": 0.087
+     }
+    }
+   }
+  ],
+  "answers": [
+   {
+    "name": "v900k_needle",
+    "prompt_tokens": 899887,
+    "text": " 474730.<ctrl100><eos><eos>{\"stream_delta\":",
+    "ttft_s": 1746.746563778026,
+    "seconds": 2138.8700889619067,
+    "cached_tokens": 0,
+    "passed": true,
+    "wall_s": 2138.9,
+    "hbm_core0": {
+     "total": 22.527,
+     "tensors": 20.702,
+     "model_code": 0.336,
+     "model_shared_scratchpad": 1.062,
+     "dma_rings": 0.137
+    }
+   }
+  ],
+  "synthetic": {
+   "name": "synthetic_1040000",
+   "prompt_tokens": 1040070,
+   "code": "7624039",
+   "text": "7624039<ctrl100><eos><eos><eos><ctrl100><eos><ctrl100><eos><ctrl100>",
+   "ttft_s": 2041.1708574378863,
+   "usage": {
+    "prompt_tokens": 1040070,
+    "completion_tokens": 16,
+    "total_tokens": 1040086,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "passed": true,
+   "wall_s": 2047.2,
+   "hbm_core0": {
+    "total": 22.527,
+    "tensors": 20.702,
+    "model_code": 0.336,
+    "model_shared_scratchpad": 1.062,
+    "dma_rings": 0.137
+   }
+  },
+  "reuse_ttft_ratio": null,
+  "start_failures": null
+ },
+ "j170/c1": {
+  "ready_s": 310.1,
+  "configs": [
+   {
+    "config": {},
+    "set": [],
+    "reset": [
+     200,
+     {
+      "reset": true
+     }
+    ],
+    "case": {
+     "name": "m64k_t1",
+     "prompt_tokens": 64098,
+     "text": " 840169.<ctrl100><eos><eos><ctrl1>I'll respond",
+     "ttft_s": 141.27038217382506,
+     "seconds": 145.6977671450004,
+     "cached_tokens": 0,
+     "passed": true,
+     "wall_s": 145.7,
+     "hbm_core0": "ModuleNotFoundError(\"No module named 'ergo'\")"
+    }
+   }
+  ],
+  "answers": [],
+  "synthetic": null,
+  "reuse_ttft_ratio": null,
+  "start_failures": null
+ }
+}

@@ -1,0 +1,576 @@
+"""Compile / warm-up management for the Neuron engine.
+
+Every compiled region is one NEFF per distinct input-shape set. A cold engine compiles them on first use, serially,
+in every rank at once; the first steps of j76 took 76-104 s each. This module makes that a separate, measured step:
+
+  1. `plan(...)` enumerates the scheduler-level shape cases a profile can produce: decode batches (B rows of
+     context ctx), prefill chunks (n rows ending at ctx), for every DP group in lockstep. Ops may refine it with
+     `ops.warmup_ctx(max_context)` (the context buckets their kernels use) and `ops.shape_key(case)` (cases mapping to
+     the same graphs are run once); v0 NeuronOps' rules are built in (`v0_shape_key`, `v0_ctx_buckets`).
+  2. `run_warmup(engine, cases, ...)`:
+       phase A (precompile, parallel): every rank traces its share of the cases (cases[rank::world]) inside the
+         toolchain's `native_precompile()` scope (libtorch_neuronx_lite: graphs are lowered and queued to the
+         compilation service without executing; the scope exit waits for all of them), so the compiles of all graphs
+         run concurrently across ranks and service workers instead of one after another. Ranks then meet at a gloo
+         barrier. NEFFs land in the persistent cache (/cache in jobs; never purge it).
+       phase B (load, lockstep): every rank runs every case for real: cache hits, NEFF load (executor build per graph
+         per rank), one execution (also proves the graphs run). KV pools are zeroed afterwards (`ops.reset()`).
+     A probe wraps the toolchain's `_fw_compiler` and `_executor_for` and the ops' region calls and records, per graph:
+     region, case, cache key, NEFF-cache hit before the compile, lower(+compile) seconds, NEFF load seconds, the
+     region's first-call wall. Serial mode (`precompile=False`) gives true per-graph compile seconds (the compile is
+     synchronous there).
+  3. A warm start = the same cases with every NEFF in the cache: what remains is trace + load per graph per rank.
+
+NEFFs depend on shapes / dtypes / collective layout only, not on weight values, and the per-layer regions are shared by
+all layers of a kind; so a truncated synthetic engine (layers 0-3: dense, MoE local, MoE global) at the serving layout
+precompiles everything the full real engine runs (`python -m merlin.serving.ergo.neuron.engine.warmup device --weights synth:4:0`).
+
+Device run (ergo-bringup job):
+    python -m merlin.serving.ergo.neuron.engine.warmup device --world 8 --weights synth:4:0 --out $VIBESYS_ARTIFACTS_DIR \
+        [--decode-buckets 1,8,64] [--chunks 128,1024] [--ctx 512,2048,8192] [--serial]
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import contextvars
+import json
+import os
+import socket
+import sys
+import time
+
+from .batch import PAGE_TOKENS as PAGE, StepBatch, SeqRows, window_first_page
+
+LABEL: contextvars.ContextVar = contextvars.ContextVar("ergo_warmup_label", default="")
+REGION: contextvars.ContextVar = contextvars.ContextVar("ergo_warmup_region", default="")
+
+
+# ------------------------------------------------------------------------------------------------ cases
+def case(kind: str, B: int, n: int, ctx: int, ng: int = 0) -> dict:
+    """kind "decode" (n == 1) | "prefill"; B sequences per DP group, n rows each, the last row at position ctx - 1;
+    ng > 0: rows only in the first ng DP groups (CP decode attends only the real rows: other graphs, j204 / j206)."""
+    c = dict(kind=kind, B=B, n=n, ctx=ctx, label=f"{kind}-B{B}-n{n}-ctx{ctx}" + (f"-g{ng}" if ng else ""))
+    if ng:
+        c["ng"] = ng
+    return c
+
+
+def v0_ctx_buckets(max_context: int) -> list[int]:
+    """Distinct global-attention key lengths of the v0 torch regions: every multiple of 512 (KEY_BLOCK)."""
+    return list(range(512, max_context + 1, 512))
+
+
+def v0_shape_key(c: dict) -> tuple:
+    """The v0 NeuronOps graphs a case runs (neuron_ops.NeuronOps.begin): attention launch shapes per layer kind,
+    the row bucket of the FFN / embed regions and the head's sampled-row bucket."""
+    from .neuron_ops import DECODE_ROWS, KEY_BLOCK, ROW_BUCKETS, bucket
+
+    B, n, ctx = c["B"], c["n"], c["ctx"]
+    start = ctx - n
+    sk = lambda s: -(-s // KEY_BLOCK) * KEY_BLOCK  # noqa: E731
+    loc = sk(ctx - max(0, start - 511))
+    if n == 1:
+        att = ("dec", bucket(B, DECODE_ROWS), sk(ctx), loc)
+    else:
+        att = ("pre", B, bucket(n, (128, 256, 512, 1024, 2048, 4096)), sk(ctx), loc) + (
+            ("sp",) if c.get("kind") == "sp_prefill" else ())
+    return att, bucket(B * n, ROW_BUCKETS), bucket(B, ROW_BUCKETS)
+
+
+def plan(prof, ops=None, max_context: int | None = None, decode_buckets=None, chunks=None, ctx=None,
+         groups: int = 1) -> tuple[list[dict], dict]:
+    """-> (cases deduplicated by the ops' shape key, summary). Defaults: decode batch sizes 1..max_decode_rows at the
+    ops' row buckets, prefill chunks = row buckets up to prof.prefill_chunk, contexts = the ops' context buckets up to
+    max_context (`ops.warmup_ctx`; v0: multiples of 512 -> capped, see summary["full_coverage_graphs"])."""
+    from .neuron_ops import DECODE_ROWS
+
+    maxc = max_context or prof.max_context
+    key = getattr(ops, "shape_key", None) or v0_shape_key
+    full_ctx = (getattr(ops, "warmup_ctx", None) or v0_ctx_buckets)(maxc)
+    if decode_buckets is None:  # B 1 and the full batch only (2 / 4 compile on first use: the j209 warm-up)
+        decode_buckets = sorted({1, max(1, prof.max_decode_rows)})
+    if chunks is None:
+        chunks = [b for b in (128, 256, 512, 1024, 2048, 4096) if b <= prof.prefill_chunk] or [prof.prefill_chunk]
+    if ctx is None:  # a geometric subset of the context buckets (the full set is reported, not compiled)
+        ctx, c = [], full_ctx[0]
+        while c <= maxc:
+            ctx.append(min(full_ctx, key=lambda x: abs(x - c)))
+            c *= 2
+        ctx = sorted(set(ctx))
+        extra = getattr(ops, "warmup_ctx_cp", None)  # CP: one context per page bucket up to the profile's max
+        if extra is not None:
+            ctx = sorted(set(ctx) | set(extra(int(prof.max_context))))
+    sp = bool(getattr(prof, "sp_prefill", False)) and groups > 1 and bool(getattr(ops, "cp", 1) > 1)
+    cpd = groups > 1 and getattr(ops, "cp", 1) > 1
+    parts_of = getattr(ops, "shape_parts", None)
+    if parts_of is not None and cpd:  # CP: cover every region graph a serving step can run, greedily
+        out, summ = _plan_parts(prof, ops, ctx, decode_buckets, sp, groups, maxc, full_ctx, chunks)
+        if getattr(ops, "dspark", None) is not None:  # DSPARK graphs (ergo/dspark: verify block, drafter regions)
+            from merlin.serving.ergo.dspark.drafter import warm_cases
+            out += warm_cases(prof, ops, groups, ctx, plan=out)
+        return out, summ
+    cases, seen = [], {}
+    for cx in ctx:
+        for B in decode_buckets:
+            cases.append(case("decode", B, 1, cx))
+            if cpd and B == 1:  # CP decode's real-row buckets a real step hits: one row in one group (C1, a lone
+                cases.append(case("decode", B, 1, cx, 1))  # request); rows in every group = the case above
+        for n in chunks:
+            if n <= cx:
+                cases.append(case("prefill", 1, n, cx))
+            if sp and n == prof.prefill_chunk and groups * n <= cx:  # SP prefill at the full chunk (tails: first use)
+                cases.append(case("sp_prefill", 1, n, cx))
+    out = []
+    for c in cases:
+        k = key(c)
+        if k in seen:
+            seen[k]["dups"].append(c["label"])
+            continue
+        c["key"], c["dups"] = repr(k), []
+        seen[k] = c
+        out.append(c)
+    cap = int(os.environ.get("ERGO_WARMUP_MAX_CASES", "60"))  # hard cap (uc-c32: 129 cases ran out of HBM for NEFFs)
+    capped = out[cap:]
+    if capped:  # keep the plan's order: every ctx's decode first, then prefill; the rest compiles on first use
+        out = out[:cap]
+    full = len({key(case("decode", B, 1, cx)) for B in decode_buckets for cx in full_ctx}
+               | {key(case("prefill", 1, n, cx)) for n in chunks for cx in full_ctx if n <= cx})
+    summ = dict(cases=len(out), raw_cases=len(cases), decode_buckets=decode_buckets, chunks=chunks, ctx=ctx,
+                max_context=maxc, ctx_buckets_full=len(full_ctx), full_coverage_cases=full, groups=groups,
+                cap=cap, capped=[c["label"] for c in capped])
+    return out, summ
+
+
+def _plan_parts(prof, ops, ctx, decode_buckets, sp, groups, maxc, full_ctx, chunks):
+    """CP warm-up by region graphs (ops.shape_parts): candidates = decode (B in decode_buckets, rows in all groups /
+    B 1 in one group) at one context (cp_fixed_pages: the table does not depend on it; else per context), prefill at
+    n in the row / Tq buckets {16, 64, 128, 256, 512, 1024} up to prefill_chunk, each at its first window (ctx = n)
+    and steady window (ctx = n + 511) and at every context of `ctx` (CP chunk buckets), SP at n = prefill_chunk; a
+    candidate is kept when it adds a region graph not yet covered. Cap: ERGO_WARMUP_MAX_CASES."""
+    fixed = int(getattr(ops, "options", {}).get("cp_fixed_pages", 0) or 0) if hasattr(ops, "options") else 0
+    cand = []
+    for cx in (ctx[:1] if fixed else ctx):
+        for B in decode_buckets:
+            cand.append(case("decode", B, 1, cx))
+            if B == 1:
+                cand.append(case("decode", B, 1, cx, 1))
+    ns = [n for n in (16, 64, 128, 256, 512, 1024, 2048, 4096) if n <= prof.prefill_chunk] or [prof.prefill_chunk]
+    for n in ns:
+        for cx in sorted({n, n + 511} | {x for x in ctx if x >= n}):
+            cand.append(case("prefill", 1, n, cx))
+    gate = []  # gated split (engine2, j458: SP steps past the 256k gate compiled on demand): one context per split
+    #   chunk bucket C (prefill_index: the split part's C = pow2 >= its pages per rank, 4 .. FLAT_PAGES)
+    sm = getattr(ops, "smap", None)
+    if _gated(sm):
+        from . import cp_attn as CPA
+        C = 4
+        while C <= CPA.FLAT_PAGES and sm.j0 * PAGE + C * PAGE * sm.ns <= prof.max_context:
+            gate.append(sm.j0 * PAGE + C * PAGE * sm.ns)
+            C *= 2
+        n = prof.prefill_chunk
+        for cx in gate:
+            cand.append(case("prefill", 1, n, cx))
+    if sp:  # pieces pad to SP_TQ rows: what varies is the window-key bucket (short prompts) and the chunk bucket C
+        far = {600000} if prof.max_context >= 600000 else set()  # (block SP regions: a second fixed-size CP chunk)
+        for cx in sorted({8, 600, 1100, 1600, 2100} | {groups * prof.prefill_chunk + 511} | set(ctx) | far | set(gate)):
+            n = max(2, min(prof.prefill_chunk, cx // groups))
+            cand.append(case("sp_prefill", 1, n, cx))
+    covered, out = set(), []
+    for c in cand:
+        parts = {repr(x) for x in ops.shape_parts(c)}
+        if parts - covered:
+            covered |= parts
+            c["key"], c["dups"], c["parts"] = repr(ops.shape_key(c)), [], sorted(parts)
+            out.append(c)
+    cap = int(os.environ.get("ERGO_WARMUP_MAX_CASES", "60"))
+    capped = out[cap:]
+    out = out[:cap]
+    summ = dict(cases=len(out), raw_cases=len(cand), decode_buckets=decode_buckets, chunks=ns, ctx=ctx, max_context=maxc,
+                ctx_buckets_full=len(full_ctx), groups=groups, cap=cap, capped=[c["label"] for c in capped],
+                parts=len(covered))
+    return out, summ
+
+
+def _forward_case(engine, c: dict, step: int, groups: int, global_pages: int, local_pages: int, cp: int = 1):
+    """One warm-up case through the engine (a dspark "spec_ahead" case: two pipelined steps, ergo/dspark)."""
+    if c["kind"] == "spec_ahead":
+        from merlin.serving.ergo.dspark.drafter import warm_ahead
+        return warm_ahead(engine, c, step, groups, global_pages, local_pages, cp)
+    return engine.forward(make_batch(c, step, groups, global_pages, local_pages, cp,
+                                     smap=getattr(getattr(engine, "ops", None), "smap", None)))
+
+
+def gated_pages(sm, npg: int, rid: int) -> list:
+    """Page ids of a sequence's npg logical pages under a gated split (StripeMap j0 > 0; engine2): page j takes the next
+    slot of its key (replicated key j % cp before j0, split key cp + j % ns after), rows offset so that they mostly hold
+    different pages (cycling over each key's slots; contents are garbage, as make_batch's)."""
+    cur, out = {}, []
+    for j in range(npg):
+        k = sm.key(j)
+        n = cur.get(k, 0)
+        cur[k] = n + 1
+        out.append(sm.page_id(k, (n + rid * 61) % sm.size(k)))
+    return out
+
+
+def _gated(smap) -> bool:
+    return smap is not None and smap.sp > 1 and 0 < smap.j0 < (1 << 59)
+
+
+def make_batch(c: dict, step: int, groups: int, global_pages: int, local_pages: int, cp: int = 1,
+               smap=None) -> StepBatch:
+    """A StepBatch with the case's shapes in every DP group: page tables cycle over the pools' non-scratch pages
+    (contents are garbage; call ops.reset() after warm-up). smap: the ops' StripeMap - under a gated split the page ids
+    follow its keys (plain ns-striped ids fail the owner-page key check past / before the gate)."""
+    if c["kind"].startswith(("spec_", "specb_")):  # dspark cases (ergo/dspark/drafter.py / batch_drafter.py)
+        from merlin.serving.ergo.dspark.drafter import warm_batch
+        return warm_batch(c, step, groups, global_pages, local_pages, cp)
+    seqs, rid = [], 0
+    gp, lp = max(1, global_pages - 1), max(1, local_pages - 1)
+    if c["kind"] == "sp_prefill":  # one request: piece g of n rows in group g, the last piece ending at ctx
+        ctx, n = c["ctx"], c["n"]
+        s0 = ctx - groups * n
+        npg = -(-ctx // PAGE)
+        lbase = window_first_page(s0)
+        gpages = gated_pages(smap, npg, 0) if _gated(smap) else [((j // cp) % gp) * cp + j % cp for j in range(npg)]
+        for g in range(groups):
+            a = s0 + g * n
+            seqs.append(SeqRows(rid=0, group=g, start=a, tokens=[3] * n, gpages=gpages[:(a + n - 1) // PAGE + 1],
+                                lbase=lbase, lpages=[(lbase + i) % lp for i in range((ctx - 1) // PAGE - lbase + 1)],
+                                sample=g == groups - 1))
+        return StepBatch(step=step, kind="prefill", seqs=seqs, ops=[[] for _ in range(groups)])
+    for g in range(c.get("ng") or groups):
+        for _ in range(c["B"]):
+            ctx, n = c["ctx"], c["n"]
+            start = ctx - n
+            npg = -(-ctx // PAGE)
+            lbase = window_first_page(start)
+            seqs.append(SeqRows(rid=rid, group=g, start=start, tokens=[3] * n,
+                                gpages=(gated_pages(smap, npg, rid) if _gated(smap) else
+                                        [((j // cp + rid) % gp) * cp + j % cp for j in range(npg)]), lbase=lbase,
+                                lpages=[(lbase + i + rid) % lp for i in range((ctx - 1) // PAGE - lbase + 1)],
+                                sample=True))
+            rid += 1
+    return StepBatch(step=step, kind=c["kind"], seqs=seqs, ops=[[] for _ in range(groups)])
+
+
+# ------------------------------------------------------------------------------------------------ probe
+class Probe:
+    """Wraps libtorch_neuronx_lite's native backend (`_fw_compiler`: lowering + compile submit, synchronous outside
+    native_precompile; `_executor_for`: NEFF load per graph) and the ops' region calls (`ops._timed`)."""
+
+    def __init__(self, ops=None):
+        self.graphs: list[dict] = []
+        self.loads: dict[str, float] = {}
+        self.regions: list[dict] = []
+        self.ops = ops
+        self._undo = []
+
+    def install(self):
+        try:
+            from libtorch_neuronx_lite.compile import native_backend as nb
+        except ImportError:
+            nb = None
+        if nb is not None:
+            fw0, ex0 = nb._fw_compiler, nb._executor_for
+
+            def fw(gm, example_inputs, *a, **k):
+                t0 = time.perf_counter()
+                out = fw0(gm, example_inputs, *a, **k)
+                dt = time.perf_counter() - t0
+                key = getattr(out, "cache_key", None)
+                hit = None
+                try:
+                    hit = key is not None and nb._lookup_persistent_key(key) is not None
+                except Exception:  # noqa: BLE001
+                    pass
+                shapes = [list(getattr(x, "shape", [])) for x in example_inputs[:12]]
+                self.graphs.append(dict(case=LABEL.get(), region=REGION.get(), key=key, cache_hit=hit,
+                                        lower_s=round(dt, 3), n_inputs=len(example_inputs), shapes=shapes))
+                return out
+
+            def ex(artifact):
+                k = artifact.cache_key
+                if k in nb._EXECUTORS:
+                    return ex0(artifact)
+                t0 = time.perf_counter()
+                out = ex0(artifact)
+                self.loads[k] = round(time.perf_counter() - t0, 3)
+                return out
+
+            nb._fw_compiler, nb._executor_for = fw, ex
+            self._undo.append(lambda: (setattr(nb, "_fw_compiler", fw0), setattr(nb, "_executor_for", ex0)))
+        ops = self.ops
+        if ops is not None and hasattr(ops, "_timed"):
+            t0f = ops._timed
+
+            def timed(name, fn, *a, **k):
+                tok = REGION.set(name)
+                t = time.perf_counter()
+                try:
+                    return t0f(name, fn, *a, **k)
+                finally:
+                    self.regions.append(dict(case=LABEL.get(), region=name, wall_s=time.perf_counter() - t))
+                    REGION.reset(tok)
+
+            ops._timed = timed
+            self._undo.append(lambda: delattr(ops, "_timed"))
+        return self
+
+    def uninstall(self):
+        for u in reversed(self._undo):
+            u()
+        self._undo = []
+
+    def report(self) -> list[dict]:
+        out = []
+        for g in self.graphs:
+            g = dict(g)
+            g["load_s"] = self.loads.get(g["key"])
+            out.append(g)
+        return out
+
+
+@contextlib.contextmanager
+def _precompile_scope(enabled: bool):
+    if not enabled:
+        yield False
+        return
+    try:
+        from libtorch_neuronx_lite.compile.native_backend import native_precompile
+    except ImportError:
+        yield False
+        return
+    with native_precompile():
+        yield True
+
+
+# ------------------------------------------------------------------------------------------------ driver
+def reset_kv(ops) -> str:
+    """Zero the KV the warm-up batches wrote. NeuronOps.reset's in-place zero_() fails on Neuron lite tensors
+    ("Can't call ReserveSpace on shared storage", j120), so fall back to copying zeros in."""
+    import torch
+
+    if not hasattr(ops, "reset"):
+        return "none"
+    try:
+        ops.reset()
+        return "ops.reset"
+    except RuntimeError:
+        for pair in getattr(ops, "pools", {}).values():
+            for t in (pair if isinstance(pair, (tuple, list)) else [pair]):
+                if isinstance(t, torch.Tensor):
+                    t.copy_(torch.zeros(t.shape, dtype=t.dtype).to(t.device))
+        for a in ("host", "times"):
+            if isinstance(getattr(ops, a, None), dict):
+                getattr(ops, a).clear()
+        return "copy_zeros"
+
+
+def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups: int = 1, global_pages: int = 64,
+               local_pages: int = 64, precompile: bool = True, log=print, barrier=None, progress=None) -> dict:
+    """Phase A (precompile, rank-split) + phase B (lockstep load/run of every case). Returns the report dict."""
+    import torch
+
+    if "NEURON_PARALLEL_COMPILE_WORKERS" not in os.environ:  # the per-process compilation service's pool
+        os.environ["NEURON_PARALLEL_COMPILE_WORKERS"] = str(max(2, (os.cpu_count() or 8) // max(1, world)))
+    ops = engine.ops
+    cp = getattr(ops, "ns", getattr(ops, "cp", 1))  # striped global pages: page j on stripe j % stripes
+    probe = Probe(ops).install()
+    rep = dict(rank=rank, world=world, cases=[c["label"] for c in cases], precompile=precompile)
+    t0 = time.perf_counter()
+    mine = cases[rank::world] if precompile else []
+    errs = []
+    if mine:
+        with _precompile_scope(True) as on, torch.no_grad():
+            rep["precompile_scope"] = on
+            for j, c in enumerate(mine):
+                tok = LABEL.set("A:" + c["label"])
+                t = time.perf_counter()
+                try:
+                    _forward_case(engine, c, 10_000 + 2 * j, groups, global_pages, local_pages, cp)
+                except Exception as e:  # noqa: BLE001 - a host-side read of a placeholder; the graphs are queued
+                    errs.append(dict(case=c["label"], error=repr(e)[:300]))
+                finally:
+                    LABEL.reset(tok)
+                log(f"warmup A {c['label']}: traced in {time.perf_counter() - t:.1f} s")
+            t_wait = time.perf_counter()
+        rep["phase_a_wait_s"] = round(time.perf_counter() - t_wait, 2)  # the scope exit waits for every compile
+    rep["phase_a_s"] = round(time.perf_counter() - t0, 2)
+    rep["phase_a_errors"] = errs
+    if barrier is not None:
+        t = time.perf_counter()
+        barrier()
+        rep["barrier_s"] = round(time.perf_counter() - t, 2)
+    t1 = time.perf_counter()
+    per_case = []
+    for j, c in enumerate(cases):
+        tok = LABEL.set("B:" + c["label"])
+        t = time.perf_counter()
+        _forward_case(engine, c, 20_000 + 2 * j, groups, global_pages, local_pages, cp)
+        dt = time.perf_counter() - t
+        LABEL.reset(tok)
+        t2 = time.perf_counter()
+        _forward_case(engine, c, 30_000 + 2 * j, groups, global_pages, local_pages, cp)
+        warm = time.perf_counter() - t2
+        per_case.append(dict(case=c["label"], first_s=round(dt, 3), second_s=round(warm, 4)))
+        log(f"warmup B {c['label']}: first {dt:.2f} s, then {warm * 1e3:.1f} ms")
+        if progress:
+            progress(j + 1, len(cases), c["label"])
+    if hasattr(ops, "warm_kvops"):  # ERGO_KV_BATCH_OPS: the batched host-tier spill / fill regions per page bucket
+        ops.warm_kvops()
+    if hasattr(ops, "warm_lsync"):  # the ring-sync KV op's region (SP prefill of prefix hits, dspark streaks)
+        t3 = time.perf_counter()
+        ops.warm_lsync()
+        log(f"warmup B lsync: {time.perf_counter() - t3:.2f} s")
+    rep["phase_b_s"] = round(time.perf_counter() - t1, 2)
+    rep["total_s"] = round(time.perf_counter() - t0, 2)
+    rep["per_case"] = per_case
+    probe.uninstall()
+    rep["graphs"] = probe.report()
+    regs: dict = {}
+    for r in probe.regions:
+        k = (r["case"], r["region"])
+        regs.setdefault(k, []).append(r["wall_s"])
+    rep["region_first_call_s"] = [dict(case=k[0], region=k[1], first_s=round(v[0], 3), calls=len(v))
+                                  for k, v in regs.items() if v[0] > 0.5]
+    rep["kv_reset"] = reset_kv(ops)
+    g = rep["graphs"]
+    rep["summary"] = dict(graphs=len(g), cache_hits=sum(1 for x in g if x["cache_hit"]),
+                          lower_s_sum=round(sum(x["lower_s"] for x in g), 1),
+                          load_s_sum=round(sum(v for v in probe.loads.values()), 1), neffs_loaded=len(probe.loads),
+                          slowest=sorted(({k: x[k] for k in ("case", "region", "lower_s", "cache_hit")} for x in g),
+                                         key=lambda x: -x["lower_s"])[:8])
+    return rep
+
+
+# ------------------------------------------------------------------------------------------------ device driver
+def _rank_main(rank: int, cores: list, port: int, args) -> None:
+    os.environ["NEURON_RT_NUM_CORES"] = "1"
+    os.environ["NEURON_RT_VISIBLE_CORES"] = str(cores[rank])
+    os.environ.setdefault("NEURON_RT_EXEC_TIMEOUT", "1800")
+    os.environ["NEURON_RT_DISABLE_EXECUTION_BARRIER"] = "1"
+    t00 = time.time()
+    log_f = open(os.path.join(args.out, f"warmup_rank{rank}.log"), "w")
+
+    def log(*a):
+        msg = " ".join(str(x) for x in a)
+        print(f"[{time.time() - t00:7.1f}s r{rank}] {msg}", flush=True, file=log_f)
+        if rank == 0:
+            print(f"[{time.time() - t00:7.1f}s r{rank}] {msg}", flush=True)
+
+    import torch
+    import torch.distributed as dist
+
+    torch.set_num_threads(int(os.environ.get("ERGO_RANK_THREADS", "4")))
+    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=len(cores))
+    import libtorch_neuronx_lite  # noqa: F401
+
+    from . import bringup as BU
+    from .model import ErgoEngine
+    from .neuron_ops import NeuronOps, make_coll
+    from .weights import rank_weights
+
+    def cpu_barrier():  # dist.barrier() asks the accelerator hooks (PrivateUse1), which Neuron lite lacks (j115)
+        dist.all_reduce(torch.zeros(1))
+
+    lay = BU._layout(len(cores))
+    cfg, wsrc, winfo = rank_weights(args.weights, lay, rank, log=log)
+    ops = NeuronOps(cfg, lay, rank, wsrc, args.global_pages, args.local_pages, make_coll(lay, rank),
+                    torch.device("neuron:0"), log=log)
+    if hasattr(wsrc, "release"):
+        wsrc.release()
+    eng = ErgoEngine(cfg, lay, ops, {0: ops}, groups=[0])
+    log(f"engine up in {time.time() - t00:.1f} s ({winfo['kind']})")
+    prof = BU._profile(args.global_pages - 1, args.local_pages - 1)
+    from dataclasses import replace
+    prof = replace(prof, prefill_chunk=args.prefill_chunk, max_decode_rows=args.max_decode_rows,
+                   max_context=args.max_context)
+    ints = lambda s: [int(x) for x in s.split(",")] if s else None  # noqa: E731
+    cases, summ = plan(prof, ops, decode_buckets=ints(args.decode_buckets), chunks=ints(args.chunks), ctx=ints(args.ctx))
+    log(f"plan: {json.dumps(summ)}")
+    rounds = []
+    for k in range(args.rounds):  # round 2+ = warm start of the same process? no: a fresh trace needs a new process
+        rep = run_warmup(eng, cases, rank, len(cores), 1, args.global_pages, args.local_pages,
+                         precompile=not args.serial and k == 0, log=log, barrier=cpu_barrier)
+        rounds.append(rep)
+    out = dict(plan=summ, weights=winfo, startup_s=round(time.time() - t00, 1), rounds=rounds)
+    with open(os.path.join(args.out, f"warmup_rank{rank}.json"), "w") as f:
+        json.dump(out, f, indent=1)
+    log(f"warmup done: {json.dumps(rounds[0]['summary'])[:1500]}")
+    cpu_barrier()
+
+
+def device(args) -> int:
+    import multiprocessing as mp
+
+    vis = os.environ.get("NEURON_RT_VISIBLE_CORES", "")
+    if "-" in vis:
+        a, b = vis.split("-")
+        cores = list(range(int(a), int(b) + 1))
+    else:
+        cores = [int(c) for c in vis.split(",") if c.strip()]
+    cores = cores[:args.world]
+    assert len(cores) == args.world, (vis, args.world)
+    os.makedirs(args.out, exist_ok=True)
+    if not os.environ.get("NEURON_RT_ROOT_COMM_ID"):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            os.environ["NEURON_RT_ROOT_COMM_ID"] = f"127.0.0.1:{s.getsockname()[1]}"
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    ctx = mp.get_context("spawn")
+    procs = [ctx.Process(target=_rank_main, args=(r, cores, port, args)) for r in range(len(cores))]
+    for p in procs:
+        p.start()
+    rc = 0
+    while procs:
+        for p in list(procs):
+            p.join(timeout=1)
+            if p.exitcode is not None:
+                procs.remove(p)
+                rc |= p.exitcode
+                if p.exitcode != 0:
+                    for q in procs:
+                        q.terminate()
+    return rc
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", choices=["device", "plan"])
+    ap.add_argument("--world", type=int, default=8)
+    ap.add_argument("--weights", default="synth:4:0")
+    ap.add_argument("--global-pages", type=int, default=160)
+    ap.add_argument("--local-pages", type=int, default=64)
+    ap.add_argument("--prefill-chunk", type=int, default=1024)
+    ap.add_argument("--max-decode-rows", type=int, default=8)
+    ap.add_argument("--max-context", type=int, default=16384)
+    ap.add_argument("--decode-buckets", default="")
+    ap.add_argument("--chunks", default="")
+    ap.add_argument("--ctx", default="")
+    ap.add_argument("--serial", action="store_true", help="no precompile phase: per-graph synchronous compile times")
+    ap.add_argument("--rounds", type=int, default=1)
+    ap.add_argument("--out", default=os.environ.get("VIBESYS_ARTIFACTS_DIR", "logs/warmup"))
+    args = ap.parse_args(argv)
+    if args.mode == "plan":
+        from dataclasses import replace
+
+        from . import bringup as BU
+        prof = replace(BU._profile(args.global_pages - 1, args.local_pages - 1), prefill_chunk=args.prefill_chunk,
+                       max_decode_rows=args.max_decode_rows, max_context=args.max_context)
+        ints = lambda s: [int(x) for x in s.split(",")] if s else None  # noqa: E731
+        cases, summ = plan(prof, None, decode_buckets=ints(args.decode_buckets), chunks=ints(args.chunks),
+                           ctx=ints(args.ctx))
+        print(json.dumps(summ))
+        for c in cases:
+            print(c["label"], c["key"], ("dups " + ",".join(c["dups"])) if c["dups"] else "")
+        sys.exit(0)
+    sys.exit(device(args))
+
+
+if __name__ == "__main__":
+    main()

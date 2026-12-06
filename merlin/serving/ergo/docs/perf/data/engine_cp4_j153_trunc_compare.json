@@ -1,0 +1,119 @@
+{
+ "token_agreement": "12/12",
+ "max_hidden_rel_err": 0.00302,
+ "median_hidden_rel_err": 0.00249,
+ "rows": [
+  {
+   "step": 1,
+   "kind": "prefill",
+   "rid": 2,
+   "group": 2,
+   "pos": 699,
+   "device": 193733,
+   "ref": 193733
+  },
+  {
+   "step": 2,
+   "kind": "decode",
+   "rid": 2,
+   "group": 2,
+   "pos": 700,
+   "device": 217213,
+   "ref": 217213
+  },
+  {
+   "step": 4,
+   "kind": "decode",
+   "rid": 2,
+   "group": 2,
+   "pos": 701,
+   "device": 168088,
+   "ref": 168088
+  },
+  {
+   "step": 5,
+   "kind": "prefill",
+   "rid": 1,
+   "group": 1,
+   "pos": 2999,
+   "device": 178221,
+   "ref": 178221
+  },
+  {
+   "step": 6,
+   "kind": "decode",
+   "rid": 1,
+   "group": 1,
+   "pos": 3000,
+   "device": 155166,
+   "ref": 155166
+  },
+  {
+   "step": 6,
+   "kind": "decode",
+   "rid": 2,
+   "group": 2,
+   "pos": 702,
+   "device": 242784,
+   "ref": 242784
+  },
+  {
+   "step": 8,
+   "kind": "decode",
+   "rid": 1,
+   "group": 1,
+   "pos": 3001,
+   "device": 164651,
+   "ref": 164651
+  },
+  {
+   "step": 10,
+   "kind": "decode",
+   "rid": 1,
+   "group": 1,
+   "pos": 3002,
+   "device": 168088,
+   "ref": 168088
+  },
+  {
+   "step": 20,
+   "kind": "prefill",
+   "rid": 0,
+   "group": 0,
+   "pos": 14999,
+   "device": 248498,
+   "ref": 248498,
+   "hidden_rel_err": 0.00136
+  },
+  {
+   "step": 21,
+   "kind": "decode",
+   "rid": 0,
+   "group": 0,
+   "pos": 15000,
+   "device": 14337,
+   "ref": 14337,
+   "hidden_rel_err": 0.00302
+  },
+  {
+   "step": 22,
+   "kind": "decode",
+   "rid": 0,
+   "group": 0,
+   "pos": 15001,
+   "device": 45732,
+   "ref": 45732,
+   "hidden_rel_err": 0.0017
+  },
+  {
+   "step": 23,
+   "kind": "decode",
+   "rid": 0,
+   "group": 0,
+   "pos": 15002,
+   "device": 70952,
+   "ref": 70952,
+   "hidden_rel_err": 0.00249
+  }
+ ]
+}

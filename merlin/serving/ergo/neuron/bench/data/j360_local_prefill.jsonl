@@ -1,0 +1,8 @@
+{"op": "prefill_attn", "B": 1, "T": 4096, "ctx": 304096, "tq": 4, "kind": "local", "compile_s": 5.5, "device_ms": 0.6168885, "p90_ms": 0.617707, "n_launch": 1, "min_ms": 0.614403, "ok": true, "core": "0", "wall_s": 16.5}
+{"op": "prefill_attn", "B": 1, "T": 1024, "ctx": 301024, "tq": 4, "kind": "local", "compile_s": 2.4, "device_ms": 0.21102949999999998, "p90_ms": 0.211795, "n_launch": 1, "min_ms": 0.209946, "ok": true, "core": "0", "wall_s": 3.2}
+{"op": "local_prefill", "tq": 4, "T": 1024, "part": "full", "S": 2048, "compile_s": 5.1, "device_ms": 0.865089, "p90_ms": 0.871251, "n_launch": 1, "min_ms": 0.860046, "ok": true, "core": "0", "wall_s": 5.4}
+{"op": "local_prefill", "tq": 4, "T": 1024, "part": "prepost", "S": 2048, "compile_s": 3.8, "device_ms": 0.4552095, "p90_ms": 0.459944, "n_launch": 1, "min_ms": 0.453859, "ok": true, "core": "0", "wall_s": 4.2}
+{"op": "local_prefill", "tq": 4, "T": 1024, "part": "core", "S": 2048, "compile_s": 4.6, "device_ms": 16.7051575, "p90_ms": 16.718225, "n_launch": 1, "min_ms": 16.689258, "ok": true, "core": "0", "wall_s": 5.1}
+{"op": "local_prefill", "tq": 4, "T": 4096, "part": "full", "S": 8192, "compile_s": 10.4, "device_ms": 8.268725, "p90_ms": 8.276287, "n_launch": 1, "min_ms": 8.245438, "ok": true, "core": "0", "wall_s": 11.0}
+{"op": "local_prefill", "tq": 4, "T": 4096, "part": "prepost", "S": 8192, "compile_s": 5.1, "device_ms": 1.7508020000000002, "p90_ms": 1.754726, "n_launch": 1, "min_ms": 1.740297, "ok": true, "core": "0", "wall_s": 5.7}
+{"op": "local_prefill", "tq": 4, "T": 4096, "part": "core", "S": 8192, "compile_s": 10.8, "device_ms": 71.306146, "p90_ms": 71.324428, "n_launch": 1, "min_ms": 71.267135, "ok": true, "core": "0", "wall_s": 12.2}

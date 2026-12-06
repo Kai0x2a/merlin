@@ -1,0 +1,107 @@
+{
+ "prompts": [
+  [
+   {
+    "role": "user",
+    "content": "What is the capital of France? Answer in one word."
+   }
+  ],
+  [
+   {
+    "role": "user",
+    "content": "Complete the Python function:\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\""
+   }
+  ],
+  [
+   {
+    "role": "user",
+    "content": "Translate to German: The weather is nice today."
+   }
+  ]
+ ],
+ "tokens": {
+  "0": [
+   251352,
+   251360,
+   845,
+   7426,
+   642,
+   949,
+   2334,
+   251348,
+   9997,
+   251334,
+   574,
+   251360,
+   845,
+   7426,
+   642,
+   1188,
+   9997,
+   251334,
+   9,
+   60680,
+   248,
+   1,
+   1,
+   7155
+  ],
+  "1": [
+   251352,
+   251360,
+   845,
+   7426,
+   547,
+   519,
+   1897,
+   251360,
+   251324,
+   2842,
+   547,
+   4858,
+   519,
+   11912,
+   1366,
+   10204,
+   251343,
+   251321,
+   731,
+   574,
+   1400,
+   11690,
+   607,
+   519
+  ],
+  "2": [
+   251352,
+   251360,
+   845,
+   7426,
+   642,
+   508,
+   4581,
+   14839,
+   251334,
+   574,
+   251360,
+   845,
+   11643,
+   614,
+   1120,
+   9518,
+   593,
+   8086,
+   4201,
+   1170,
+   1131,
+   9753,
+   251348,
+   614
+  ]
+ },
+ "text": {
+  "0": "I'll respond with one word: Paris. I'll respond with just Paris.<ctrl2>Paris<ctrl100><eos><eos>{\"",
+  "1": "I'll respond to the user's request to complete the Python function fib(n). I should decide on the",
+  "2": "I'll respond with a simple translation. I'll translate \"The weather is nice today.\" into German: \""
+ }
+}

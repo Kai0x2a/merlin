@@ -1,0 +1,7 @@
+samples = 1
+
+[[objective]]
+name = "smoke_kernel_ms"
+direction = "min"
+unit = "ms"
+relative_noise = 0.5

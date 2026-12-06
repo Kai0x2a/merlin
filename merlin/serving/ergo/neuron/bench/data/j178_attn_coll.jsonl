@@ -1,0 +1,5 @@
+{"partition": "pair", "op": "all_gather", "bytes": 4096, "ranks": 2, "t1_ms": 0.6131624492506186, "tK_ms": 1.0819508228451014, "per_op_us": 7.324818337413793, "ok": true}
+{"partition": "pair", "op": "all_gather", "bytes": 8192, "ranks": 2, "t1_ms": 0.6701824720948935, "tK_ms": 1.1363518424332142, "per_op_us": 7.283896411536261, "ok": true}
+{"partition": "pair", "op": "all_gather", "bytes": 33792, "ranks": 2, "t1_ms": 0.7208969754477342, "tK_ms": 1.2133276322856545, "per_op_us": 7.694229013092505, "ok": true}
+{"partition": "pair", "op": "all_gather", "bytes": 133120, "ranks": 2, "t1_ms": 0.6917785542706648, "tK_ms": 1.2142083530003827, "per_op_us": 8.162965605151841, "ok": true}
+{"partition": "pair", "op": "all_gather", "bytes": 1048576, "ranks": 2, "t1_ms": 0.9589084889739752, "tK_ms": 2.2392339926833906, "per_op_us": 20.005085995459616, "ok": true}

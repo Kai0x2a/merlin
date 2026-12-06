@@ -1,0 +1,72 @@
+[
+  {
+    "project": "serving/ergo",
+    "workload": "agentx-uc-c32",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-12-05",
+    "commit": "54384ac",
+    "run_id": "j382",
+    "primary_metric": "tok/s/chip",
+    "primary_value": 256.4,
+    "valid": true,
+    "accuracy_gate": "pass (fr A0/B3)",
+    "notes": "BF16 KV (2050 dev / 12288 host), block=1, pre-host-gap fix",
+    "metrics": {"requests": 84, "cache_read_pct": 81.2, "itl_p50_ms": 446, "prefill_tok_s": 1761}
+  },
+  {
+    "project": "serving/ergo",
+    "workload": "agentx-uc-c32",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-12-06",
+    "commit": "3e1acea",
+    "run_id": "j459",
+    "primary_metric": "tok/s/chip",
+    "primary_value": 361.4,
+    "valid": true,
+    "accuracy_gate": "pass (fr A0/B3 + needles)",
+    "notes": "FP8 KV (3900 dev / 24576 host), sp_resume_min=6144, pre-fe31c67",
+    "metrics": {"requests": 93, "cache_read_pct": 87.1, "host_gap_ms": 94, "prefill_tok_s": 1895}
+  },
+  {
+    "project": "serving/ergo",
+    "workload": "agentx-uc-c32",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-12-06",
+    "commit": "25c7e6f",
+    "run_id": "j490",
+    "primary_metric": "tok/s/chip",
+    "primary_value": 489.9,
+    "valid": true,
+    "accuracy_gate": "pass (fr A0/B2 + needles)",
+    "notes": "Committed FP8 C32 profile + scheduler host-gap fix (6.7 ms gap)",
+    "metrics": {"requests": 123, "cache_read_pct": 91.4, "ttft_p50_s": 18.3, "itl_p50_ms": 374, "prefill_tok_s": 1656}
+  },
+  {
+    "project": "serving/ergo",
+    "workload": "agentx-uc-c1",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-12-05",
+    "commit": "ergo-j357",
+    "run_id": "j357",
+    "primary_metric": "p90_tok/s/user",
+    "primary_value": 29.3,
+    "valid": true,
+    "accuracy_gate": "pass",
+    "notes": "C1 DSPARK S=4 serial verify, block=16, window=32k",
+    "metrics": {"p50_tok_s": 37.9, "tpot_p50_ms": 26.4, "tpot_p90_ms": 34.2, "requests": 49}
+  },
+  {
+    "project": "serving/ergo",
+    "workload": "agentx-uc-c1",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-12-06",
+    "commit": "3e1acea",
+    "run_id": "j462",
+    "primary_metric": "p90_tok/s/user",
+    "primary_value": 35.1,
+    "valid": true,
+    "accuracy_gate": "pass (fr A0/B3)",
+    "notes": "C1 pipelined DSPARK (ERGO_DSPARK_AHEAD=1), 99.5% pipelined, 3.1 tok/verify",
+    "metrics": {"p50_tok_s": 47.6, "tpot_p50_ms": 21.0, "tpot_p90_ms": 28.5, "requests": 54, "cache_read_pct": 98.8}
+  }
+]

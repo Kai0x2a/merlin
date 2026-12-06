@@ -1,0 +1,10 @@
+{"op": "decode_global_v3", "B": 4, "tq": 8, "ctx": 16384, "check": true, "check_rel_err": 0.0035968762822449207, "check_ok": true, "compile_s": 0.0, "device_ms": 0.257083, "p90_ms": 0.259364, "n_launch": 1, "min_ms": 0.249803, "ok": true, "core": "8", "wall_s": 19.8}
+{"op": "decode_global_v3", "B": 1, "tq": 8, "ctx": 65536, "compile_s": 4.0, "device_ms": 0.2139575, "p90_ms": 0.215982, "n_launch": 1, "min_ms": 0.209861, "ok": true, "core": "8", "wall_s": 5.8}
+{"op": "decode_global_v3", "B": 1, "tq": 8, "ctx": 262144, "compile_s": 6.3, "device_ms": 0.4039735, "p90_ms": 0.40661, "n_launch": 1, "min_ms": 0.402359, "ok": true, "core": "8", "wall_s": 8.6}
+{"op": "decode_global_v3", "B": 1, "tq": 8, "ctx": 1048576, "compile_s": 14.7, "device_ms": 0.9992810000000001, "p90_ms": 1.002273, "n_launch": 1, "min_ms": 0.992639, "ok": true, "core": "8", "wall_s": 18.7}
+{"op": "decode_global_v3", "B": 4, "tq": 8, "ctx": 262144, "compile_s": 14.5, "device_ms": 1.0698235, "p90_ms": 1.074036, "n_launch": 1, "min_ms": 1.062454, "ok": true, "core": "8", "wall_s": 18.5}
+{"op": "decode_global_v3", "B": 16, "tq": 8, "ctx": 65536, "compile_s": 14.4, "device_ms": 1.296918, "p90_ms": 1.305033, "n_launch": 1, "min_ms": 1.282718, "ok": true, "core": "8", "wall_s": 18.5}
+{"op": "decode_global_v3", "B": 32, "tq": 8, "ctx": 32768, "compile_s": 14.5, "device_ms": 1.6476305, "p90_ms": 1.659483, "n_launch": 1, "min_ms": 1.628107, "ok": true, "core": "8", "wall_s": 18.6}
+{"op": "decode_global_v3", "B": 32, "tq": 8, "ctx": 65536, "compile_s": 26.5, "device_ms": 2.474294, "p90_ms": 2.489495, "n_launch": 1, "min_ms": 2.445948, "ok": true, "core": "8", "wall_s": 32.6}
+{"op": "decode_global_v3", "B": 32, "tq": 8, "ctx": 262144, "compile_s": 127.5, "device_ms": 8.635783, "p90_ms": 8.649373, "n_launch": 1, "min_ms": 8.612011, "ok": true, "core": "8", "wall_s": 133.2}
+{"op": "decode_global_v3", "B": 8, "tq": 8, "ctx": 131072, "compile_s": 14.5, "device_ms": 1.148139, "p90_ms": 1.153285, "n_launch": 1, "min_ms": 1.144098, "ok": true, "core": "8", "wall_s": 18.2}

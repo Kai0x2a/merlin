@@ -1,0 +1,192 @@
+{
+ "started": 1796290845.022052,
+ "ready_s": 305.1,
+ "config": {
+  "model": "Amazon-FMR/Ergo",
+  "profile": {
+   "name": "C32",
+   "runner": "neuron",
+   "layout": "v1cp-c32",
+   "max_context": 1048576,
+   "global_pages": 1800,
+   "local_pages": 128,
+   "host_pages": 4096,
+   "max_seqs": 8,
+   "prefill_chunk": 1024,
+   "max_decode_rows": 8,
+   "mixed": false,
+   "prefill_every": 1,
+   "prefix_cache": true,
+   "sticky_tokens": 4096,
+   "greedy_default": true,
+   "reasoning_parser": true,
+   "tool_parser": true,
+   "eos_ids": [
+    1,
+    248
+   ],
+   "bench_concurrency": 32,
+   "engine_options": "block=16"
+  },
+  "layout": {
+   "name": "v1cp-c32",
+   "replicas": 1,
+   "attn_tp": 16,
+   "attn_cp": 1,
+   "attn_dp": 4,
+   "moe_ep": 64,
+   "moe_tp": 1,
+   "dense_tp": 64,
+   "lm_tp": 64,
+   "cores": 64,
+   "global_cp_over_dp": true,
+   "moe_dispatch": "all_gather",
+   "embed_on_host": false,
+   "kv_split": false,
+   "block_layers": 1,
+   "rank_map": "linear",
+   "moe_cells": "linear",
+   "notes": "v1 sharding, global layers CP4 over the DP groups (stride 16), no KV split"
+  },
+  "max_context": 1048576,
+  "replicas": [
+   {
+    "replica": 0,
+    "layout": {
+     "name": "v1cp-c32",
+     "replicas": 1,
+     "attn_tp": 16,
+     "attn_cp": 1,
+     "attn_dp": 4,
+     "moe_ep": 64,
+     "moe_tp": 1,
+     "dense_tp": 64,
+     "lm_tp": 64,
+     "cores": 64,
+     "global_cp_over_dp": true,
+     "moe_dispatch": "all_gather",
+     "embed_on_host": false,
+     "kv_split": false,
+     "block_layers": 1,
+     "rank_map": "linear",
+     "moe_cells": "linear",
+     "notes": "v1 sharding, global layers CP4 over the DP groups (stride 16), no KV split"
+    },
+    "kv": {
+     "groups": 4,
+     "global_pages": 1799,
+     "local_pages": 127,
+     "max_seqs": 8,
+     "page_bytes": {
+      "g": 0,
+      "l": 0
+     },
+     "cp": 4
+    },
+    "warmup_s": 228.1
+   }
+  ],
+  "prefix_cache": true,
+  "chips": 16,
+  "cores": 64,
+  "kv_dtype": "bfloat16",
+  "bench_concurrency": 32
+ },
+ "france": {
+  "reasoning": "I'll respond with one word: Paris. I'll respond with just Paris.",
+  "content": "Paris<ctrl100><eos><eos>{\"",
+  "usage": {
+   "prompt_tokens": 60,
+   "completion_tokens": 24,
+   "total_tokens": 84,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "seconds": 44.5
+ },
+ "prefix": {
+  "first": {
+   "prompt_tokens": 1374,
+   "completion_tokens": 8,
+   "total_tokens": 1382,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "repeat": {
+   "prompt_tokens": 1374,
+   "completion_tokens": 8,
+   "total_tokens": 1382,
+   "prompt_tokens_details": {
+    "cached_tokens": 1280
+   }
+  },
+  "same_text": false
+ },
+ "reset": [
+  200,
+  {
+   "reset": true
+  }
+ ],
+ "after_reset": {
+  "usage": {
+   "prompt_tokens": 1374,
+   "completion_tokens": 8,
+   "total_tokens": 1382,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "state": 0
+ },
+ "tf": [
+  {
+   "config": {},
+   "reset": [
+    200,
+    {
+     "reset": true
+    }
+   ],
+   "fr": {
+    "passed": true,
+    "positions": {
+     "A": 550,
+     "B": 116,
+     "C": 63
+    },
+    "flips": {
+     "A": 0,
+     "B": 2,
+     "C": 15
+    },
+    "tier_b_budget": 10,
+    "requests": 29,
+    "decode_matched": 683,
+    "decode_flips": 17
+   },
+   "fr_seconds": 825.7,
+   "result": {
+    "passed": true,
+    "positions": {
+     "A": 550,
+     "B": 116,
+     "C": 63
+    },
+    "flips": {
+     "A": 0,
+     "B": 3,
+     "C": 9
+    },
+    "tier_b_budget": 10,
+    "judged_agreement": 0.9954954954954955,
+    "overall_agreement": 0.9835390946502057
+   },
+   "seconds": 524.9
+  }
+ ],
+ "harness_rc": 1,
+ "service_exit": 0
+}

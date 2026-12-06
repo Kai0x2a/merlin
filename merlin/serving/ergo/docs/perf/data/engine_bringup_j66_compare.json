@@ -1,0 +1,168 @@
+{
+ "token_agreement": "16/18",
+ "max_hidden_rel_err": 0.23877,
+ "rows": [
+  {
+   "step": 1,
+   "kind": "prefill",
+   "rid": 0,
+   "pos": 699,
+   "device": 109654,
+   "ref": 109654,
+   "hidden_rel_err": 0.00605
+  },
+  {
+   "step": 1,
+   "kind": "prefill",
+   "rid": 1,
+   "pos": 99,
+   "device": 243826,
+   "ref": 243826,
+   "hidden_rel_err": 0.00917
+  },
+  {
+   "step": 2,
+   "kind": "decode",
+   "rid": 0,
+   "pos": 700,
+   "device": 125277,
+   "ref": 125277,
+   "hidden_rel_err": 0.00531
+  },
+  {
+   "step": 2,
+   "kind": "decode",
+   "rid": 1,
+   "pos": 100,
+   "device": 84865,
+   "ref": 84865,
+   "hidden_rel_err": 0.00986
+  },
+  {
+   "step": 4,
+   "kind": "decode",
+   "rid": 0,
+   "pos": 701,
+   "device": 45269,
+   "ref": 45269,
+   "hidden_rel_err": 0.00532
+  },
+  {
+   "step": 4,
+   "kind": "decode",
+   "rid": 1,
+   "pos": 101,
+   "device": 4201,
+   "ref": 4201,
+   "hidden_rel_err": 0.00973
+  },
+  {
+   "step": 5,
+   "kind": "prefill",
+   "rid": 2,
+   "pos": 1299,
+   "device": 108910,
+   "ref": 108910,
+   "hidden_rel_err": 0.00524
+  },
+  {
+   "step": 6,
+   "kind": "decode",
+   "rid": 0,
+   "pos": 702,
+   "device": 194295,
+   "ref": 194295,
+   "hidden_rel_err": 0.0056
+  },
+  {
+   "step": 6,
+   "kind": "decode",
+   "rid": 1,
+   "pos": 102,
+   "device": 91358,
+   "ref": 91358,
+   "hidden_rel_err": 0.01014
+  },
+  {
+   "step": 6,
+   "kind": "decode",
+   "rid": 2,
+   "pos": 1300,
+   "device": 215403,
+   "ref": 215403,
+   "hidden_rel_err": 0.00569
+  },
+  {
+   "step": 7,
+   "kind": "decode",
+   "rid": 0,
+   "pos": 703,
+   "device": 261277,
+   "ref": 261277,
+   "hidden_rel_err": 0.00532
+  },
+  {
+   "step": 7,
+   "kind": "decode",
+   "rid": 1,
+   "pos": 103,
+   "device": 83516,
+   "ref": 75573,
+   "hidden_rel_err": 0.23877
+  },
+  {
+   "step": 7,
+   "kind": "decode",
+   "rid": 2,
+   "pos": 1301,
+   "device": 197033,
+   "ref": 197033,
+   "hidden_rel_err": 0.1947
+  },
+  {
+   "step": 8,
+   "kind": "decode",
+   "rid": 0,
+   "pos": 704,
+   "device": 11485,
+   "ref": 11485,
+   "hidden_rel_err": 0.00563
+  },
+  {
+   "step": 8,
+   "kind": "decode",
+   "rid": 1,
+   "pos": 104,
+   "device": 208404,
+   "ref": 208404,
+   "hidden_rel_err": 0.00994
+  },
+  {
+   "step": 8,
+   "kind": "decode",
+   "rid": 2,
+   "pos": 1302,
+   "device": 163344,
+   "ref": 233400,
+   "hidden_rel_err": 0.22112
+  },
+  {
+   "step": 9,
+   "kind": "decode",
+   "rid": 2,
+   "pos": 1303,
+   "device": 45664,
+   "ref": 45664,
+   "hidden_rel_err": 0.00558
+  },
+  {
+   "step": 10,
+   "kind": "decode",
+   "rid": 2,
+   "pos": 1304,
+   "device": 102344,
+   "ref": 102344,
+   "hidden_rel_err": 0.00566
+  }
+ ]
+}

@@ -1,0 +1,471 @@
+{
+ "meta": {
+  "job": "j86",
+  "world": 64,
+  "cores": "0-63, rank = core",
+  "method": "in-graph functional collectives (TorchNeuron lite native backend), each case compiled with K=1 and K=8 chained ops in one region; per_op_us = (t8 - t1) / 7 of synced host-wall medians (20 iters); launch_ms_k1 = whole region incl. launch",
+  "groups": "world = all 64; cp8 = v0 chip-pair cells {4j+s, 32+4j+s}",
+  "total_bytes": "the full gathered / reduced tensor; all_to_all: per-rank send x 64",
+  "caveat": "per-op values below ~1 MiB are within launch noise (some negative): use the attn agent's 65-op slopes (INTERFACES 'Rank maps for collectives') for small sizes. The job aborted at the cp8 fp32 [32, 8, 130] all-gather (1 MiB result on chip-pair cells): later cases (tp8 / tp16 / cp4 / kv pairs) not measured here"
+ },
+ "rows": [
+  {
+   "op": "all_gather",
+   "group": "world",
+   "shape": [
+    1,
+    512
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 65536,
+   "ranks": 64,
+   "launch_ms_k1": 0.8019,
+   "launch_ms_k8": 0.9922,
+   "per_op_us": 27.2,
+   "algbw_GBps": 2.41,
+   "per_op_us_reliable": false
+  },
+  {
+   "op": "all_gather",
+   "group": "world",
+   "shape": [
+    1,
+    2048
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 262144,
+   "ranks": 64,
+   "launch_ms_k1": 0.8317,
+   "launch_ms_k8": 0.8334,
+   "per_op_us": 0.2,
+   "algbw_GBps": 1061.03,
+   "per_op_us_reliable": false
+  },
+  {
+   "op": "all_gather",
+   "group": "world",
+   "shape": [
+    1,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 1048576,
+   "ranks": 64,
+   "launch_ms_k1": 0.9946,
+   "launch_ms_k8": 1.2666,
+   "per_op_us": 38.9,
+   "algbw_GBps": 26.99,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_gather",
+   "group": "world",
+   "shape": [
+    4,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 4194304,
+   "ranks": 64,
+   "launch_ms_k1": 1.0284,
+   "launch_ms_k8": 1.2739,
+   "per_op_us": 35.1,
+   "algbw_GBps": 119.6,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_gather",
+   "group": "world",
+   "shape": [
+    16,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 16777216,
+   "ranks": 64,
+   "launch_ms_k1": 1.5979,
+   "launch_ms_k8": 1.955,
+   "per_op_us": 51.0,
+   "algbw_GBps": 328.87,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_gather",
+   "group": "world",
+   "shape": [
+    64,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 67108864,
+   "ranks": 64,
+   "launch_ms_k1": 1.4565,
+   "launch_ms_k8": 3.9441,
+   "per_op_us": 355.4,
+   "algbw_GBps": 188.84,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_gather",
+   "group": "world",
+   "shape": [
+    256,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 268435456,
+   "ranks": 64,
+   "launch_ms_k1": 2.4018,
+   "launch_ms_k8": 8.2354,
+   "per_op_us": 833.4,
+   "algbw_GBps": 322.11,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "reduce_scatter",
+   "group": "world",
+   "shape": [
+    64,
+    512
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 65536,
+   "ranks": 64,
+   "launch_ms_k1": 1.0039,
+   "launch_ms_k8": 1.1306,
+   "per_op_us": 18.1,
+   "algbw_GBps": 3.62,
+   "per_op_us_reliable": false
+  },
+  {
+   "op": "reduce_scatter",
+   "group": "world",
+   "shape": [
+    64,
+    2048
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 262144,
+   "ranks": 64,
+   "launch_ms_k1": 1.4511,
+   "launch_ms_k8": 1.1442,
+   "per_op_us": -43.8,
+   "algbw_GBps": null,
+   "per_op_us_reliable": false
+  },
+  {
+   "op": "reduce_scatter",
+   "group": "world",
+   "shape": [
+    64,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 1048576,
+   "ranks": 64,
+   "launch_ms_k1": 0.9634,
+   "launch_ms_k8": 1.5001,
+   "per_op_us": 76.7,
+   "algbw_GBps": 13.68,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "reduce_scatter",
+   "group": "world",
+   "shape": [
+    256,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 4194304,
+   "ranks": 64,
+   "launch_ms_k1": 1.011,
+   "launch_ms_k8": 1.7672,
+   "per_op_us": 108.0,
+   "algbw_GBps": 38.82,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "reduce_scatter",
+   "group": "world",
+   "shape": [
+    1024,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 16777216,
+   "ranks": 64,
+   "launch_ms_k1": 1.3209,
+   "launch_ms_k8": 3.9121,
+   "per_op_us": 370.2,
+   "algbw_GBps": 45.32,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "reduce_scatter",
+   "group": "world",
+   "shape": [
+    4096,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 67108864,
+   "ranks": 64,
+   "launch_ms_k1": 1.5443,
+   "launch_ms_k8": 5.2473,
+   "per_op_us": 529.0,
+   "algbw_GBps": 126.86,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "reduce_scatter",
+   "group": "world",
+   "shape": [
+    16384,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 268435456,
+   "ranks": 64,
+   "launch_ms_k1": 3.3899,
+   "launch_ms_k8": 14.0064,
+   "per_op_us": 1516.6,
+   "algbw_GBps": 176.99,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_reduce",
+   "group": "world",
+   "shape": [
+    4,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 65536,
+   "ranks": 64,
+   "launch_ms_k1": 1.0009,
+   "launch_ms_k8": 1.0912,
+   "per_op_us": 12.9,
+   "algbw_GBps": 5.08,
+   "per_op_us_reliable": false
+  },
+  {
+   "op": "all_reduce",
+   "group": "world",
+   "shape": [
+    16,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 262144,
+   "ranks": 64,
+   "launch_ms_k1": 1.2949,
+   "launch_ms_k8": 1.1817,
+   "per_op_us": -16.2,
+   "algbw_GBps": null,
+   "per_op_us_reliable": false
+  },
+  {
+   "op": "all_reduce",
+   "group": "world",
+   "shape": [
+    64,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 1048576,
+   "ranks": 64,
+   "launch_ms_k1": 0.8971,
+   "launch_ms_k8": 1.5059,
+   "per_op_us": 87.0,
+   "algbw_GBps": 12.06,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_reduce",
+   "group": "world",
+   "shape": [
+    256,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 4194304,
+   "ranks": 64,
+   "launch_ms_k1": 1.1063,
+   "launch_ms_k8": 1.983,
+   "per_op_us": 125.2,
+   "algbw_GBps": 33.49,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_reduce",
+   "group": "world",
+   "shape": [
+    1024,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 16777216,
+   "ranks": 64,
+   "launch_ms_k1": 1.4566,
+   "launch_ms_k8": 4.0006,
+   "per_op_us": 363.4,
+   "algbw_GBps": 46.16,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_reduce",
+   "group": "world",
+   "shape": [
+    4096,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 67108864,
+   "ranks": 64,
+   "launch_ms_k1": 2.5933,
+   "launch_ms_k8": 11.2382,
+   "per_op_us": 1235.0,
+   "algbw_GBps": 54.34,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_reduce",
+   "group": "world",
+   "shape": [
+    16384,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "total_bytes": 268435456,
+   "ranks": 64,
+   "launch_ms_k1": 5.729,
+   "launch_ms_k8": 29.3909,
+   "per_op_us": 3380.3,
+   "algbw_GBps": 79.41,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_to_all",
+   "group": "world",
+   "shape": [
+    64,
+    512
+   ],
+   "dtype": "bfloat16",
+   "what": "MoE combine: per-route rows to the owning DP group",
+   "total_bytes": 4194304,
+   "ranks": 64,
+   "launch_ms_k1": 1.0537,
+   "launch_ms_k8": 1.3112,
+   "per_op_us": 36.8,
+   "algbw_GBps": 114.02,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_to_all",
+   "group": "world",
+   "shape": [
+    64,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "what": "MoE combine: per-route rows to the owning DP group",
+   "total_bytes": 67108864,
+   "ranks": 64,
+   "launch_ms_k1": 0.932,
+   "launch_ms_k8": 1.3684,
+   "per_op_us": 62.4,
+   "algbw_GBps": 1076.32,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_to_all",
+   "group": "world",
+   "shape": [
+    512,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "what": "MoE combine: per-route rows to the owning DP group",
+   "total_bytes": 536870912,
+   "ranks": 64,
+   "launch_ms_k1": 1.4522,
+   "launch_ms_k8": 4.2307,
+   "per_op_us": 396.9,
+   "algbw_GBps": 1352.55,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_to_all",
+   "group": "world",
+   "shape": [
+    2048,
+    8192
+   ],
+   "dtype": "bfloat16",
+   "what": "MoE combine: per-route rows to the owning DP group",
+   "total_bytes": 2147483648,
+   "ranks": 64,
+   "launch_ms_k1": 2.838,
+   "launch_ms_k8": 13.8502,
+   "per_op_us": 1573.2,
+   "algbw_GBps": 1365.07,
+   "per_op_us_reliable": true
+  },
+  {
+   "op": "all_gather",
+   "group": "cp8",
+   "shape": [
+    4,
+    8,
+    128
+   ],
+   "dtype": "bfloat16",
+   "what": "Q all-gather",
+   "total_bytes": 65536,
+   "ranks": 8,
+   "launch_ms_k1": 0.4375,
+   "launch_ms_k8": 0.4989,
+   "per_op_us": 8.8,
+   "algbw_GBps": 7.47,
+   "per_op_us_reliable": false
+  },
+  {
+   "op": "all_gather",
+   "group": "cp8",
+   "shape": [
+    4,
+    8,
+    130
+   ],
+   "dtype": "float32",
+   "what": "CP partial (o, m, l) exchange",
+   "total_bytes": 133120,
+   "ranks": 8,
+   "launch_ms_k1": 0.3341,
+   "launch_ms_k8": 0.6094,
+   "per_op_us": 39.3,
+   "algbw_GBps": 3.38,
+   "per_op_us_reliable": false
+  },
+  {
+   "op": "all_gather",
+   "group": "cp8",
+   "shape": [
+    32,
+    8,
+    128
+   ],
+   "dtype": "bfloat16",
+   "what": "Q all-gather",
+   "total_bytes": 524288,
+   "ranks": 8,
+   "launch_ms_k1": 0.4873,
+   "launch_ms_k8": 0.5806,
+   "per_op_us": 13.3,
+   "algbw_GBps": 39.35,
+   "per_op_us_reliable": false
+  }
+ ]
+}

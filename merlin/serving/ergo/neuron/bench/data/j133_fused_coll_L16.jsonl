@@ -1,0 +1,12 @@
+{"case": "local_c1", "form": "attn_only", "layers": 16, "region_ms": 2.1205229801125824, "per_layer_ms": 0.1325326862570364, "pipe_region_ms": 1.3774707447737455, "pipe_per_layer_ms": 0.0860919215483591, "ok": true}
+{"case": "local_c1", "form": "one", "layers": 16, "region_ms": 10.410757677163929, "per_layer_ms": 0.6506723548227455, "pipe_region_ms": 3.583388344850391, "pipe_per_layer_ms": 0.22396177155314945, "ok": true}
+{"case": "local_c8", "form": "attn_only", "layers": 16, "region_ms": 2.3830426391214132, "per_layer_ms": 0.14894016494508833, "pipe_region_ms": 1.873374660499394, "pipe_per_layer_ms": 0.11708591628121212, "ok": true}
+{"case": "local_c8", "form": "one", "layers": 16, "region_ms": 11.28570722648874, "per_layer_ms": 0.7053567016555462, "pipe_region_ms": 2.885945455636829, "pipe_per_layer_ms": 0.18037159097730182, "ok": true}
+{"case": "global_c1", "form": "attn_only", "layers": 16, "region_ms": 2.7436662232503295, "per_layer_ms": 0.1714791389531456, "pipe_region_ms": 2.4567532003857195, "pipe_per_layer_ms": 0.15354707502410747, "ok": true}
+{"case": "global_c1", "form": "one", "layers": 16, "region_ms": 32.47736921766773, "per_layer_ms": 2.029835576104233, "pipe_region_ms": 10.151167889125645, "pipe_per_layer_ms": 0.6344479930703528, "ok": true}
+{"case": "global_c8", "form": "attn_only", "layers": 16, "region_ms": 9.972659754566848, "per_layer_ms": 0.623291234660428, "pipe_region_ms": 9.356366156134754, "pipe_per_layer_ms": 0.5847728847584222, "ok": true}
+{"case": "global_c8", "form": "one", "layers": 16, "region_ms": 32.371351250912994, "per_layer_ms": 2.023209453182062, "pipe_region_ms": 15.404542698524892, "pipe_per_layer_ms": 0.9627839186578058, "ok": true}
+{"case": "moe_c32", "form": "kernel_only", "layers": 16, "region_ms": 12.118972395546734, "per_layer_ms": 0.7574357747216709, "pipe_region_ms": 12.081360851880163, "pipe_per_layer_ms": 0.7550850532425102, "ok": true}
+{"case": "moe_c32", "form": "one", "layers": 16, "region_ms": 39.03457708656788, "per_layer_ms": 2.4396610679104924, "pipe_region_ms": 18.159069353714585, "pipe_per_layer_ms": 1.1349418346071616, "ok": true}
+{"case": "moe_c1", "form": "kernel_only", "layers": 16, "region_ms": 2.8168761171400547, "per_layer_ms": 0.17605475732125342, "pipe_region_ms": 2.111101453192532, "pipe_per_layer_ms": 0.13194384082453325, "ok": true}
+{"case": "moe_c1", "form": "one", "layers": 16, "region_ms": 20.227783278096467, "per_layer_ms": 1.2642364548810292, "pipe_region_ms": 3.9249888504855335, "pipe_per_layer_ms": 0.24531180315534584, "ok": true}
