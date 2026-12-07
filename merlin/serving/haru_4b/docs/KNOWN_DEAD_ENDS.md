@@ -31,5 +31,10 @@ Hardware-verified pitfalls discovered during the `higurashi-ai/Haru-4B` bring-up
    - Running GQA (`rep=4`) softmax over `[4, 4096]` used only 4/128 VectorE partitions (3.1%), bottlenecking at `3.86 ms` VectorE time at `B=80` (`226 GB/s`).
    - **Resolution:** Quadrant-pack all 4 query heads into `[128 (4×32 tiles), 128 (s_tile)]` with all reductions/broadcasts anchored at partition 0 (avoiding cross-quadrant AP conflicts `[NCC_IIGCA117]`). Cut `B=80` `nki_attn` from `5.93 ms` → **`2.98 ms` (`451 GB/s`)**.
 
-9. **NKI channels-last `[B, T, C]` Codec slower than `[B, C, T]` shift-mul-add (`codec.py`):**
-   - Rewriting the entire VibeVoice Codec in `[B, T, C]` eliminated per-block transposes but regressed `B=24` from `59.0 ms` to `65.4 ms` because `neuronx-cc` lowers 7-tap depthwise shift-mul-add more efficiently with contiguous `T` (`[B, C, T]`). Keeping `[B, C, T]` with depthwise shift-mul-add + matmul downsampling won at every batch size (`B=24`: `59.0 ms`, `B=32`: `91.1 ms`, `B=48`: `128.5 ms`).
+9. **Channels-last `[B, T, C]` Codec slower than `[B, C, T]` shift-mul-add (`codec.py`):**
+   - Rewriting the entire VibeVoice Codec in `[B, T, C]` eliminated per-block transposes but regressed `B=24` from `59.0 ms` to `65.4 ms` because `neuronx-cc` lowers 7-tap depthwise shift-mul-add more efficiently with contiguous `T` (`[B, C, T]`). Keeping `[B, C, T]` and replacing Stages 0..3 with fused LNC=2 NKI kernels (`neuron/nki_codec.py`) cut `B=24` to `25.09 ms` and `B=64` to `45.53 ms`.
+
+10. **NKI Codec GpSimd `rsqrt`, batch-padding multiple of 8, and `B=64 → B=80` spill cliff (`neuron/nki_codec.py`):**
+    - Using `engine=nisa.gpsimd_engine` for `rsqrt` and running `C=32`/`C=64` on only 32/64 of 128 partitions left Stages 0..3 at `24.16 ms` at `B=24`. Switching to ScalarE `nisa.activation(op=nl.rsqrt)` + packing `G = 128 // C` batch rows onto all 128 partitions cut Stages 0..3 to `10.47 ms` (`2.31x` faster) with identical `41–43 dB` BF16 SNR.
+    - Because Stage 0 (`C=32`) packs `G=4` rows per LNC=2 core (`unit = 2*G = 8`), choose Codec microbatches divisible by 8: in `Pipe 3x LM + 1x Codec`, `3×64=192` (`128.28 ms`, RT) ran **faster** than `3×60=180` (`134.20 ms`, padded to 64 + concat overhead).
+    - Non-NKI stages (Stages 4..6 / down / up) hit a compiler spill cliff between `B=64` (`45.53 ms`, `0.71 ms/sess`) and `B=80` (`80.52 ms`, `1.01 ms/sess`), making `B=64` (or `B=48` for DP4) the optimal Codec microbatch size.

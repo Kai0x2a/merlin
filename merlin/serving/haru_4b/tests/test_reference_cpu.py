@@ -140,3 +140,35 @@ def test_audio_wav_and_pcm16_roundtrip():
     pcm = float32_to_pcm16(sig)
     back = pcm16_to_float32(pcm)
     assert np.max(np.abs(back - sig)) < 2e-4
+
+
+def test_nki_codec_weight_packing():
+    from merlin.serving.haru_4b.codec import CodecBlock
+    from merlin.serving.haru_4b.neuron.codec import _supports_nki_codec
+    from merlin.serving.haru_4b.neuron.nki_codec import pack_stage3_c256_weights, pack_stage3_weights
+
+    assert _supports_nki_codec(HaruConfig().codec) is True
+    assert _supports_nki_codec(HaruConfig.tiny().codec) is False
+
+    for c in (32, 64, 128):
+        g = 128 // c
+        n_h = (4 * c) // 128
+        blocks = [CodecBlock(c, 1e-5).eval() for _ in range(3)]
+        packed = pack_stage3_weights(blocks)
+        assert len(packed) == 11
+        ones_blk, norm_w, conv_w, conv_b, gamma, ffn_norm_w, w1_blk, b1, w2_blk, b2, ffn_gamma = packed
+        assert ones_blk.shape == (128, 128)
+        assert int(ones_blk.sum().item()) == g * c * c
+        assert norm_w.shape == (128, 3)
+        assert conv_w.shape == (128, 3, 7)
+        assert w1_blk.shape == (128, 3, g, n_h, 128)
+        assert b1.shape == (128, 3, n_h)
+        assert w2_blk.shape == (128, 3, g, n_h, 128)
+        assert b2.shape == (128, 3)
+        assert ffn_gamma.shape == (128, 3)
+
+    blocks256 = [CodecBlock(256, 1e-5).eval() for _ in range(3)]
+    packed256 = pack_stage3_c256_weights(blocks256)
+    assert len(packed256) == 10
+    assert packed256[5].shape == (128, 3, 2, 8, 128)
+    assert packed256[7].shape == (128, 3, 8, 2, 128)

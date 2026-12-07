@@ -2,10 +2,11 @@
 
 Measures real simultaneous 4-core execution across NEURON_RT_VISIBLE_CORES=0,1,2,3 for:
   1. ``dp4``: 4 independent combined LM+Head+Codec replicas (1 per core) — tests real-time
-     scaling (e.g. B=8/core -> C=32, B=12/core -> C=48) and max HBM capacity (B=72/core -> C=288).
-  2. ``pipe2x2``: 2 LM+Head cores (B=40 or B=48 per core) + 2 dedicated Codec cores
-     (microbatch=16), running simultaneously across all 4 cores to measure peak real-time
-     pipelined full-duplex capacity (C=80 to C=96 real-time sessions on 1 Trn2 chip!).
+     scaling (e.g. B=48/core -> C=192 RT!) and max HBM capacity (B=64/core -> C=256).
+  2. ``pipe2x2``: 2 LM+Head cores + 2 dedicated Codec cores.
+  3. ``pipe3x1``: 3 LM+Head cores (B=72 or B=80 per core) + 1 dedicated NKI Codec core
+     running simultaneously across all 4 cores to measure peak real-time pipelined full-duplex
+     capacity (C=216 to C=240 real-time sessions on 1 Trn2 chip!).
 """
 
 from __future__ import annotations
@@ -13,13 +14,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import statistics
 import subprocess
 import sys
 import time
 from pathlib import Path
-
-from ..neuron.runtime import hbm_summary_gib
 
 
 def _launch_dp4_point(
@@ -110,11 +108,16 @@ def _launch_dp4_point(
     }
 
 
-def _launch_pipe2x2(checkpoint: str, lm_batch: int, max_seq: int, iters: int, codec_mb: int = 24) -> dict:
-    """Simultaneous 2x LM cores + 2x Codec cores across all 4 NeuronCores of 1x Trn2."""
+def _launch_pipe(checkpoint: str, n_lm: int, lm_batch: int, max_seq: int, iters: int, codec_mb: int) -> dict:
+    """Simultaneous ``n_lm`` LM cores + ``4 - n_lm`` Codec cores across all 4 NeuronCores of 1x Trn2."""
+    n_codec = 4 - n_lm
+    total_c = n_lm * lm_batch
+    assert total_c % n_codec == 0
+    codec_per_core = total_c // n_codec
+    topo = f"pipe_{n_lm}lm_{n_codec}codec"
+
     procs: list[tuple[str, int, subprocess.Popen]] = []
-    # Cores 0, 1: LM+Head at batch = lm_batch
-    for core in (0, 1):
+    for core in range(n_lm):
         cmd = [
             sys.executable,
             "-m",
@@ -139,7 +142,6 @@ def _launch_pipe2x2(checkpoint: str, lm_batch: int, max_seq: int, iters: int, co
         env["VLLM_NEURON_BACKEND"] = "neuron"
         procs.append(("lm", core, subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)))
 
-    # Cores 2, 3: Dedicated Codec handling `lm_batch` sessions in microbatches of 16 (and 8 remainder)
     codec_script = "\n".join(
         [
             "from pathlib import Path",
@@ -152,7 +154,7 @@ def _launch_pipe2x2(checkpoint: str, lm_batch: int, max_seq: int, iters: int, co
             "cfg = HaruConfig.from_file(p / 'config.json')",
             "st = load_safetensors_state(p)",
             "dev = device(0)",
-            f"B = {lm_batch}",
+            f"B = {codec_per_core}",
             f"mb = {codec_mb} if B % {codec_mb} == 0 else (16 if B % 16 == 0 else 8)",
             "n_ch = B // mb",
             "nc = NeuronVibeVoiceCodec(cfg.codec, st, dev, batch_size=mb, compile_graphs=True)",
@@ -178,7 +180,7 @@ def _launch_pipe2x2(checkpoint: str, lm_batch: int, max_seq: int, iters: int, co
             "print('RESULT_JSON:' + json.dumps({'status': 'ok', 'batch_size': B, 'codec_mb': mb, 'p50_ms': round(statistics.median(ts), 2), 'p90_ms': round(ts[int(0.9 * (len(ts) - 1))], 2)}))",
         ]
     )
-    for core in (2, 3):
+    for core in range(n_lm, 4):
         env = dict(os.environ)
         env["NEURON_RT_VISIBLE_CORES"] = str(core)
         env["NEURON_RT_NUM_CORES"] = "1"
@@ -206,11 +208,11 @@ def _launch_pipe2x2(checkpoint: str, lm_batch: int, max_seq: int, iters: int, co
         lm_p50 = max(r["lm_and_head"]["p50_ms"] for r in lm_res)
         codec_p50 = max(r["p50_ms"] for r in codec_res)
         pipe_period = max(lm_p50, codec_p50)
-        total_c = 2 * lm_batch
         return {
-            "topology": "pipe_2lm_2codec",
+            "topology": topo,
             "status": "ok",
             "per_lm_core_batch": lm_batch,
+            "codec_mb": codec_res[0]["codec_mb"],
             "total_concurrency": total_c,
             "max_seq": max_seq,
             "lm_stage_p50_ms": round(lm_p50, 2),
@@ -219,7 +221,15 @@ def _launch_pipe2x2(checkpoint: str, lm_batch: int, max_seq: int, iters: int, co
             "realtime_ok": pipe_period < 133.33,
             "aggregate_frames_per_sec": round(total_c * 1000.0 / pipe_period, 2),
         }
-    return {"topology": "pipe_2lm_2codec", "status": "error", "lm": lm_res, "codec": codec_res}
+    return {"topology": topo, "status": "error", "lm": lm_res, "codec": codec_res}
+
+
+def _launch_pipe2x2(checkpoint: str, lm_batch: int, max_seq: int, iters: int, codec_mb: int = 24) -> dict:
+    return _launch_pipe(checkpoint, n_lm=2, lm_batch=lm_batch, max_seq=max_seq, iters=iters, codec_mb=codec_mb)
+
+
+def _launch_pipe3x1(checkpoint: str, lm_batch: int, max_seq: int, iters: int, codec_mb: int = 64) -> dict:
+    return _launch_pipe(checkpoint, n_lm=3, lm_batch=lm_batch, max_seq=max_seq, iters=iters, codec_mb=codec_mb)
 
 
 def main() -> None:
@@ -227,27 +237,29 @@ def main() -> None:
     ap.add_argument("--checkpoint", default="/home/ec2-user/.cache/haru-4b")
     ap.add_argument("--max-seq", type=int, default=4096)
     ap.add_argument("--iters", type=int, default=20)
+    ap.add_argument("--skip-lm-only", action="store_true")
     ap.add_argument("--out-json", default="")
     args = ap.parse_args()
 
     results = []
-    # 1. 4x DP Combined real-time points (C=4, C=64, C=96) & max HBM (C=256)
-    for b, mb in [(1, 1), (16, 16), (24, 24), (64, 16)]:
-        print(f"\n[4core] DP4 Combined: per_core_batch={b} (total C={4*b})...", flush=True)
+    # 1. 4x DP Combined real-time points (C=4, C=128, C=192 RT!) & max HBM (C=256)
+    for b, mb in [(1, 1), (32, 32), (48, 48), (64, 32)]:
+        print(f"\n[4core] DP4 Combined: per_core_batch={b} (total C={4*b}, codec_mb={mb})...", flush=True)
         r = _launch_dp4_point(args.checkpoint, b, args.max_seq, mb, args.iters, lm_only=False)
         print(" ", json.dumps(r), flush=True)
         results.append(r)
 
     # 2. 4x DP LM-only max HBM & real-time (B=80/core -> C=320!)
-    print("\n[4core] DP4 LM-only max HBM: per_core_batch=80 (total C=320)...", flush=True)
-    r = _launch_dp4_point(args.checkpoint, 80, args.max_seq, 16, args.iters, lm_only=True)
-    print(" ", json.dumps(r), flush=True)
-    results.append(r)
+    if not args.skip_lm_only:
+        print("\n[4core] DP4 LM-only max HBM: per_core_batch=80 (total C=320)...", flush=True)
+        r = _launch_dp4_point(args.checkpoint, 80, args.max_seq, 16, args.iters, lm_only=True)
+        print(" ", json.dumps(r), flush=True)
+        results.append(r)
 
-    # 3. 2x LM + 2x Codec pipelined peak real-time (C=96 at B=48/LM + 2x24/Codec; C=104 at B=52/LM + 2x26/Codec)
-    for lm_b, cmb in [(48, 24), (52, 26)]:
-        print(f"\n[4core] Pipelined 2x LM + 2x Codec: per_lm_batch={lm_b} (total C={2*lm_b}, codec_mb={cmb})...", flush=True)
-        r = _launch_pipe2x2(args.checkpoint, lm_b, args.max_seq, args.iters, codec_mb=cmb)
+    # 3. 3x LM + 1x NKI Codec pipelined (C=192 RT at B=64/LM + 3x64/Codec)
+    for lm_b, cmb in [(64, 64)]:
+        print(f"\n[4core] Pipelined 3x LM + 1x Codec: per_lm_batch={lm_b} (total C={3*lm_b}, codec_mb={cmb})...", flush=True)
+        r = _launch_pipe3x1(args.checkpoint, lm_b, args.max_seq, args.iters, codec_mb=cmb)
         print(" ", json.dumps(r), flush=True)
         results.append(r)
 

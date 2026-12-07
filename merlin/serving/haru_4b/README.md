@@ -11,17 +11,17 @@ Self-contained AWS Trainium2 (`trn2.3xlarge`, 1 chip / 4 LNC=2 NeuronCores / 96 
 
 ## Validated Results on `trn2.3xlarge` (Single Trainium2 Chip, BF16, `max_seq=4096`)
 
-All results below use our two custom LNC=2 NKI kernels ([`neuron/nki_gdn.py`](neuron/nki_gdn.py), [`neuron/nki_attn.py`](neuron/nki_attn.py)) plus the Neuron-optimized VibeVoice Codec ([`codec.py`](codec.py)).
+All results below use our four custom LNC=2 NKI kernels across the full pipeline — GatedDeltaNet recurrence ([`neuron/nki_gdn.py`](neuron/nki_gdn.py)), Flash-Decoding GQA ([`neuron/nki_attn.py`](neuron/nki_attn.py)), and 128-partition packed + C=256 fused 3-block VibeVoice Codec stages ([`neuron/nki_codec.py`](neuron/nki_codec.py)).
 
 ### 1. C=1 Parity vs CPU BF16 Reference (6 steps, `neuron:0`)
 
-| Metric | Measured on Trainium2 (NKI) |
+| Metric | Measured on Trainium2 (Full NKI) |
 |---|---|
 | Hidden state cosine similarity | **0.99965 – 0.99999** |
 | MeanFlow audio latent cosine similarity | **0.99736 – 0.99995** |
-| VibeVoice encoder SNR | **42.9 – 49.5 dB** |
-| VibeVoice decoder SNR | **27.0 – 37.3 dB** |
-| C=1 steady-state step latency (1/4 cores) | **38.39 ms p50** (`29.20` LM + `4.73` enc + `4.56` dec) — **3.47x faster than real time** |
+| VibeVoice encoder SNR | **42.1 – 49.8 dB** |
+| VibeVoice decoder SNR | **27.5 – 37.2 dB** |
+| C=1 steady-state step latency (1/4 cores) | **38.12 ms p50** (`28.99` LM + `4.51` enc + `4.63` dec) — **3.50x faster than real time** |
 
 ### 2. Single-Core LM Concurrency Scaling to KV-Cache OOM (1 LNC=2 Core, 24 GiB HBM, `max_seq=4096`)
 
@@ -36,16 +36,25 @@ All results below use our two custom LNC=2 NKI kernels ([`neuron/nki_gdn.py`](ne
 | 80 | 187.38 | **123.26** | **1.52x** | **Yes (Max HBM!)** | 22.66 |
 | 88 | OOM | **OOM** | — | — | KV-cache OOM (`status=4`) |
 
-### 3. Full Single Trainium2 Chip (`trn2.3xlarge`, 4 LNC=2 Cores = 96 GiB HBM, `max_seq=4096`)
+### 3. Single-Core VibeVoice Codec Scaling (Baseline PyTorch vs Custom NKI Codec)
+
+| Codec Batch `B` | Baseline PyTorch (ms) | **NKI Codec (ms)** | Speedup | ms / session | 1-Core RT Capacity (`<133.3 ms`) |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 46.34 | **28.58** | **1.62x** | 1.79 | 74.6 |
+| 24 | 63.89 | **25.09** | **2.55x** | 1.05 | 127.5 |
+| 32 | 111.56 | **29.93** | **3.73x** | 0.94 | 142.6 |
+| 48 | 151.11 | **38.89** | **3.89x** | 0.81 | 164.6 |
+| **64** | 212.50 | **45.53** | **4.67x** | **0.71** | **187.4** (`200` pipelined `3x64`) |
+
+### 4. Full Single Trainium2 Chip (`trn2.3xlarge`, 4 LNC=2 Cores = 96 GiB HBM, `max_seq=4096`)
 
 | Topology | Total Concurrency `C` | Step p50 (ms) | Real-Time (`<133.3 ms`) | Throughput (frames/s) | KV + GDN State | Notes |
 |---|---:|---:|:---:|---:|---:|---|
-| `DP4 Combined` (`B=1`/core) | **4** | 38.95 | Yes | 103.4 | 0.69 GiB | Lowest latency full-duplex |
-| `DP4 Combined` (`B=16`/core) | **64** | **100.54** | Yes | 642.2 | 11.07 GiB | 2x previous DP4 combined RT |
-| **`DP4 Combined` (`B=24`/core)** | **96** | **120.68** | **Yes** | **799.0** | 16.60 GiB | **3x previous DP4 combined RT** (zero pipeline latency!) |
-| `Pipe 2x LM + 2x Codec` (`B=48`/LM) | **96** | 113.95 | Yes | 842.5 | 16.60 GiB | `88.9 ms` LM / `114.0 ms` Codec (`2x24` microbatch) |
-| **`Pipe 2x LM + 2x Codec` (`B=52`/LM)** | **104** | **124.61** | **Yes** | **834.6** | 17.99 GiB | **Peak full-duplex RT on 1x Trn2** (`93.6 ms` LM / `124.6 ms` Codec) |
-| `DP4 Combined` (`B=64`/core) | **256** | 287.16 | No | 910.9 | 44.28 GiB | **Max combined concurrency** (OOM at `C=288`) |
+| `DP4 Combined` (`B=1`/core) | **4** | **38.09** | Yes | 106.7 | 0.69 GiB | Lowest latency full-duplex (`3.50x` RT) |
+| `DP4 Combined` (`B=32`/core) | **128** | **103.34** | Yes | 1248.6 | 22.14 GiB | 4x baseline DP4 combined RT |
+| **`DP4 Combined` (`B=48`/core)** | **192** | **130.34** | **Yes** | **1476.4** | 33.21 GiB | **6x baseline DP4 RT (`p90=131.1 ms`, zero pipeline latency!)** |
+| **`Pipe 3x LM + 1x Codec` (`B=64`/LM)** | **192** | **128.28** | **Yes** | **1496.7** | 33.21 GiB | `107.7 ms` LM / `128.3 ms` NKI Codec (`3x64` chunks) |
+| `DP4 Combined` (`B=64`/core) | **256** | **166.19** | No | 1544.9 | 44.28 GiB | **Max combined concurrency** (`1.73x` faster vs OptCodec; OOM at `C=288`) |
 | **`DP4 LM-only` (`B=80`/core)** | **320** | **128.88** | **Yes** | **2542.7** | 55.35 GiB | **All 320 HBM-fitting LM sessions real-time** (KV OOM at `C=352`) |
 
 ## Quickstart
@@ -60,7 +69,7 @@ pytest -q merlin/serving/haru_4b/tests
 ### 2. Full-Duplex WebSocket Server & Browser Demo (Trainium2)
 
 ```bash
-# Single core (up to B=8 real-time, B=64 max HBM)
+# Single core (up to B=48 real-time, B=64 max HBM)
 NEURON_RT_VISIBLE_CORES=0 NEURON_RT_NUM_CORES=1 \
   NEURON_RT_ROOT_COMM_ID=127.0.0.1:63182 \
   NEURON_RT_XU_COMPUTE_MAX_QUEUED_REQUESTS=63 \
@@ -68,9 +77,9 @@ NEURON_RT_VISIBLE_CORES=0 NEURON_RT_NUM_CORES=1 \
   python -m merlin.serving.haru_4b.server \
     --backend neuron --checkpoint /path/to/haru-4b --batch-size 4 --port 8998
 
-# Full single Trainium2 chip (4x DP replicas -> 32 simultaneous real-time callers)
+# Full single Trainium2 chip (4x DP replicas -> up to 192 simultaneous real-time callers)
 python -m merlin.serving.haru_4b.server \
-  --backend neuron --checkpoint /path/to/haru-4b --dp 4 --batch-size 8 --port 8998
+  --backend neuron --checkpoint /path/to/haru-4b --dp 4 --batch-size 48 --port 8998
 ```
 
 Then open `http://localhost:8998` in a browser for live microphone-to-speaker full-duplex conversation, or drive concurrent callers from the CLI:
