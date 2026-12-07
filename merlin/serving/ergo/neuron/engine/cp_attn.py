@@ -139,7 +139,9 @@ def _part_shape(seqs: list, part: str, smap, Bt: int, device: bool, fixed_pages:
     # Br in {1, Bt}: a lone row (C1) attends 1 row; any other step attends all Bt (padding rows l = 0). Intermediate
     # powers of two would be one more decode graph each (j2 uc-c32: warm-up NEFFs exhausted HBM, Allocation Failure)
     Br = 1 if (real <= 1 and len(seqs) <= 1) else Bt
-    if spec and Br > 1:  # dspark verify block (docs/perf/dspark.md): its S <= dp pieces, not every padded row
+    flat = DYN_FLAT and (not device or (fixed_pages and CP_DYN))  # (the flat work list will take Br > 1 rows)
+    if spec and Br > 1 and not flat:  # dspark verify block: its S <= dp pieces, not every padded row. On the flat
+        #   work list padding rows add no items, so keep Bt (the warmed shape: shape_key is 1 or Bt, j672 fix).
         Br = min(Bt, pow2_at_least(len(seqs), 1))
     n = pow2_at_least(max(1, max((p for c in per for p, _ in c), default=1)), 128 if device else 4)
     if fixed_pages:  # fixed-shape index (whole-step decode regions: one graph per batch bucket, not per page bucket)
