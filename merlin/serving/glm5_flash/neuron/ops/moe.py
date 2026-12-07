@@ -51,6 +51,7 @@ shard blocks above are both handled by `dequant_blk`.
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -634,6 +635,23 @@ _PREFILL = _make_prefill_kernels()
 PREFILL_AUTO = "fp8_prefill_auto"
 PREFILL_BY_M = ((8192, "fp8_prefill_ipz"), (16384, "fp8_prefill_ipr"),
                 (32768, "fp8_prefill_ipr"))  # (largest M, kernel), ascending; i15 plan 41: M 32768 (one call)
+# Issue 17 item 1 (opt-in until the full-stack gate): GLM_MOE_PREFILL_SMALL_M picks the 2048 < M <= 8192 kernels (the
+# AgentX chunked-prefill regime: 512-2048 rows per group x dp 4).
+#   unset / "": main's ipz (fp32); the engine's bf16 partial then runs ipz on fp32 and casts once (no ipz bf16 twin).
+#   "ipr":   fp32 path ipr (bitwise ipz: both bitwise ipx); the bf16 partial keeps fp32 + one cast (bitwise main).
+#   "iprbh": fp32 path ipr, and the bf16 partial runs the bf16 twin iprbh (as M > 8192 already does): not bitwise main
+#            at M <= 8192 (one bf16 rounding per expert touch instead of one cast), the M > 8192 numerics.
+PREFILL_SMALL_M = os.environ.get("GLM_MOE_PREFILL_SMALL_M", "")
+if PREFILL_SMALL_M not in ("", "ipr", "iprbh"):
+    raise ValueError(f"GLM_MOE_PREFILL_SMALL_M={PREFILL_SMALL_M!r}: expected '', 'ipr' or 'iprbh'")
+PREFILL_SMALL_M_MAX = 8192
+# M <= PREFILL_SMALL_M_MIN keeps ipz under the flag too: ipr / iprbh pair the tiles ("pad": an odd remainder runs on
+# the slot's sentinel), and at M 2048 most slots have one tile (device, synthetic crit routing, 10 tiles: ipz 2542 us,
+# ipr 2908, iprbh 2742; M 4096 / 15 tiles: 3063 / 3066 / 2915; M 8192 / 27 tiles: 4271 / 3880 / 3710).
+PREFILL_SMALL_M_MIN = 2048
+if PREFILL_SMALL_M:
+    PREFILL_BY_M = ((PREFILL_SMALL_M_MIN, "fp8_prefill_ipz"), (PREFILL_SMALL_M_MAX, "fp8_prefill_ipr")) + PREFILL_BY_M[1:]
+PREFILL_SMALL_M_BF16 = PREFILL_SMALL_M == "iprbh"  # the bf16 twin at M <= PREFILL_SMALL_M_MAX
 PREFILL_KERNEL = PREFILL_AUTO
 PREFILL_KERNELS = ("fp8_prefill_ipx", "fp8_prefill", "fp8_prefill_ip", "fp8_prefill_ipw", "fp8_prefill_ipd",
                    "fp8_prefill_ipy", "fp8_prefill_ipye", "fp8_prefill_ipz", "fp8_prefill_ipp",
@@ -874,6 +892,15 @@ def routed_fp8_prefill(x, aff, w, sh=None, mapped=None):
         raise ValueError(f"PREFILL_KERNEL {name!r} not in {PREFILL_KERNELS}"
                          + (" (a per-channel kernel needs a per-channel shard: moe.to_pc)" if name in PREFILL_PC else ""))
     return _prefill_kernel(name)[KERNEL_PROGS](*args)[0]  # (out, h scratch planes)
+
+
+def bf16_twin_served(M: int) -> bool:
+    """i15 plan 30 / issue 17: whether the bf16-partial prefill FFN at M runs a bf16 twin kernel (PREFILL_BF16) rather
+    than the fp32 kernel + one cast. Under PREFILL_AUTO an M <= PREFILL_SMALL_M_MAX takes the twin only with
+    GLM_MOE_PREFILL_SMALL_M=iprbh (so "ipr" stays bitwise main); M <= PREFILL_SMALL_M_MIN runs ipz (no twin)."""
+    if prefill_kernel_name(M) not in PREFILL_BF16:
+        return False
+    return PREFILL_KERNEL != PREFILL_AUTO or M > PREFILL_SMALL_M_MAX or PREFILL_SMALL_M_BF16
 
 
 def prefill_kernel_name(M: int) -> str:
@@ -1388,7 +1415,7 @@ def ffn_fp8_prefill(x_all, w, routing=None, keep=None, bf16=False):
     M = x_all.shape[0]
     if M > PREFILL_MAX_M and "gate" in w and (PREFILL_LARGE_M == "split" or not (MAP_KERNEL and map_kernel_ok(M, w))):
         return _ffn_fp8_prefill_split(x_all, w, routing, keep, bf16)
-    if bf16 and "gate" in w and not is_pc(w) and prefill_kernel_name(x_all.shape[0]) not in PREFILL_BF16:
+    if bf16 and "gate" in w and not is_pc(w) and not bf16_twin_served(x_all.shape[0]):
         return ffn_fp8_prefill(x_all, w, routing, keep).to(torch.bfloat16)
     sh = shared_partial(x_all, w, bf16=True) if bf16 and "gate" in w else shared_partial(x_all, w)
     if "gate" not in w:

@@ -1138,3 +1138,36 @@ GpSimd 0.71; W1 VectorE 44.60 (-5.1), ScalarE 16.92 (+9.6: ~1.2 us per [128, 512
 ~1.6 us per fp32 add on device, perf-sim 2.7), TensorE 39.31, DMA 45.31. W2 puts 16 tiles on ScalarE + GpSimd (~19 /
 ~26 us per item) and that chain, not VectorE, then paces the item: no gain. With W1 the item is near the DMA / stream
 floor (DMA active ~45 us per item): the next lever is the stream or the loop, not the evacuation.
+
+## Issue 17 items 1-2: the 2048 < M <= 8192 prefill kernel (opt-in) and the routing map's ceiling
+
+**Item 1: `GLM_MOE_PREFILL_SMALL_M` (opt-in, default off: main's dispatch).** Values:
+- `ipr`: `fp8_prefill_ipr` at 2048 < M <= 8192. This is bitwise ipz. The engine's bf16 partial keeps the fp32 kernel + one cast there, so it stays bitwise main.
+- `iprbh`: as `ipr`, and the bf16 partial runs the bf16 twin `fp8_prefill_iprbh` in that range, as M > 8192 already does. That is not bitwise main: it rounds once per expert touch rather than one cast at the end. Rel vs fp32 is 1.8e-3 on crit routing and 3.0e-3 on random routing, the same numerics as M 16384.
+
+M <= 2048 keeps ipz either way (`PREFILL_SMALL_M_MIN`; `moe.bf16_twin_served`).
+
+Device measurements:
+- Setup: trn2.3xlarge, one LNC2 core, standalone NKI -> NEFF -> nrt.
+- Inputs: synthetic FP8 shard (`test_moe_fp8_prefill.synthetic_weights`) at E_L 10.
+- Timing: NRT device us per call, median of 3 interleaved rounds x 10 calls.
+- Every ipr output is bitwise ipz.
+
+| M, routing (tiles) | ipz | ipr | iprbh (bf16 sh) |
+|---|---|---|---|
+| 2048 crit (10) | 2542.0 | 2907.5 (+14.4 %) | 2742.2 (+7.9 %) |
+| 4096 crit (15) | 3063.3 | 3066.4 (+0.1 %) | 2914.9 (-4.8 %) |
+| 8192 crit (27) | 4270.5 | 3879.5 (-9.2 %) | 3710.1 (-13.1 %) |
+| 2048 random (79) | 9415.4 | 7759.4 (-17.6 %) | 7524.0 (-20.1 %) |
+| 4096 random (150) | 16598.1 | 14197.8 (-14.5 %) | 13822.2 (-16.7 %) |
+
+- **Why the sign depends on tiles per slot.** ipr / iprbh run the row loops two tiles at a time (`pair="pad"`, `peel2`), and an odd remainder's second tile runs on the slot's sentinel. A one-tile slot therefore costs about two tiles. Critical-rank-like routing (`crit`: CRIT_ROWS scaled to M) at M 2048 has eight one-tile slots out of nine, so the pairing loses. With more tiles per slot, the two-tile body, the 16-slot ring and (iprbh) hkeep win.
+- **Why the threshold is static in M.** The kernel is fixed per graph (static in M), so the cut is set where realistic routing gains: M 4096 and 8192, the AgentX chunk sizes of 1024 / 2048 rows per group x dp 4. Heavy routing (random, or a skewed layer's critical rank) would also gain at M 2048, but the typical rank there loses.
+- **Why not the unpadded pair form.** `hkeep` needs the two-tile body (`kernel_assert`: "hkeep runs the two-tile body only"), so there is no unpadded hkeep variant (pair=True + hkeep) to take the odd tile alone.
+- **Projection.** The 16-chip replay with `--compare-cost prefill_moe_scale=0.95` (about the M 4096-8192 gain, applied to all prefill MoE) gives AGENTX_UC_C32 +2.1 % tok/s/chip and AGENTX_UC_C1 +1.5 %.
+- **Not verified on this host** (no torch_xla, no checkpoint): the self-test on real shards with the flag, and step times.
+
+**Item 2: `moe_prefill_map_nki.prefill_map`, ruled out as low value (not changed).**
+- j81 NTFF at M 16384: 160-170 us per layer, of which `nonzero_with_count` is 84 us, the token-major HBM bounce 19 us and the back half 24 us. That is 7.1 ms per prefill step over 42 layers, about 1.1 % of the step's prefill MoE time.
+- The replay's ceiling for removing the whole kernel (`prefill_moe_scale=0.989`) is +0.1 % (C64 8k1k) to +0.4 % (AGENTX_UC_C32) tok/s/chip.
+- The open lever is balancing the compaction over all 8 GpSimd cores per program: today it uses 5 cores, one per slot, M elements each. Splitting each slot's rows into 8 pieces, with the pieces moved onto partitions 16c by TensorE selection matmuls instead of the HBM bounce, would cut the per-core elements to 5M/8, about -30 us. But the per-piece compacted lists then need an ordered, element-granular merge (dynamic-offset DMAs whose -1 tails overwrite each other in order), and the whole gain is about 0.1 % of a step. Not attempted.
