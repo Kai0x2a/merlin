@@ -1616,10 +1616,12 @@ def cp_merge_select(cs, cj, k: int = TOPK_POOLS):
 # (`cp_merge_select` + this rank's slice), the same rule bit for bit. "torch": the reference functions (the parent
 # revision's graph). The kernels serve a local pool count Pl in (512, CP_SELECT_MAX_POOLS] and B <= 16 rows; any other
 # shape runs the torch functions. Up to 12288 (the 393,216 bucket at cp 8) the compaction is one nonzero_with_count;
-# GLM_CP_SELECT_CHUNKED=1 (opt-in until the device gate) serves up to dsa_cp_select_nki.NT_MAX * 128 = 32768 (the
-# 1,048,576 bucket at cp 8) with the chunked compaction instead of the torch radix / lift + compact_pools chain.
+# GLM_CP_SELECT_CHUNKED=1 (chunked compaction) or GLM_CP_SELECT_MM=1 (matmul compaction; opt-in until the device gate)
+# serves up to dsa_cp_select_nki.NT_MAX * 128 = 32768 (the 1,048,576 bucket at cp 8) instead of the torch radix / lift
+# + compact_pools chain.
 CP_SELECT = "nki"
-CP_SELECT_MAX_POOLS = 32768 if os.environ.get("GLM_CP_SELECT_CHUNKED", "0") == "1" else 12288
+_CP_SELECT_OPT_IN = "1" in (os.environ.get("GLM_CP_SELECT_CHUNKED", "0"), os.environ.get("GLM_CP_SELECT_MM", "0"))
+CP_SELECT_MAX_POOLS = 32768 if _CP_SELECT_OPT_IN else 12288
 CP_SELECT_MAX_ROWS = 16
 _CP_SELECT_OVERRIDE = None  # test hook: (local(sc, base_r, start, cp=, debug=) -> sel [, pick], merge(g, base_r, cp=,
 #   debug=) -> keep fp32 [, keep_all fp32]) in the kernels' contract (`cp_local_select_ref`, `cp_merge_select_ref`)

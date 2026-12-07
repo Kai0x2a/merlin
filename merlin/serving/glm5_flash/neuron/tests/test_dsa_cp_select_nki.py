@@ -436,3 +436,13 @@ def test_chunked_route_gate(flag, expect):
     out = subprocess.run([sys.executable, "-c", code], env=env, cwd=ROOT, capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
     assert out.stdout.split()[-4:] == [str(expect), str(expect == 32768), "True", "False"], out.stdout
+
+
+def test_matmul_compaction_opt_in():
+    """GLM_CP_SELECT_MM=1 (read at import): the one-hot matmul compaction (no GpSimd) gives the same bits at every Pl up
+    to 32768, and routes the 1M bucket to the kernel like GLM_CP_SELECT_CHUNKED. The local-select tests run again under it."""
+    env = dict(os.environ, GLM_CP_SELECT_MM="1")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", str(Path(__file__)), "-k",
+                          "test_local_random or test_local_exact_ties or test_local_ties_across_chunks"],
+                         env=env, cwd=ROOT, capture_output=True, text=True, timeout=7200)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-1000:]
