@@ -882,11 +882,12 @@ which the radix select ~72 us, compaction ~33 us, the merge gather 27.6 us (GpSi
 core for 512 ids: a candidate for a cross-partition spread later). Remaining for the gate: the startup self-test
 `dsa_cp_decode_select` at Pl = CP_SELECT_MAX_POOLS and `decode_ms_by_rows_ctx["8sx1048576"]` / `["16x1048576"]`.
 
-### Opt-in matmul compaction (`GLM_CP_SELECT_MM=1`, `_local_select_mm`)
+### Matmul compaction (default in `cp_local_select_tkg`, up to `Pl = 32768`)
 
-Same contract and bits as the chunked kernel above (it stays the default path, with `GLM_CP_SELECT_CHUNKED=1` for the
-1M bucket); `GLM_CP_SELECT_MM=1` (read at import) switches `cp_local_select_tkg` to a compaction without GpSimd and also
-raises `dsa.CP_SELECT_MAX_POOLS` to 32768.
+Replaces the chunked GpSimd `nonzero_with_count` path above as the single default implementation of
+`cp_local_select_tkg` (removing both `GLM_CP_SELECT_CHUNKED` and `GLM_CP_SELECT_MM`; `dsa.CP_SELECT = "torch"` remains
+the torch fallback) and sets `dsa.CP_SELECT_MAX_POOLS = 32768` (serving up to the 1M bucket at cp 8). Same contract and
+bits as the reference (`cp_local_select_ref`), strictly faster at every `(B, Pl)` from 393k to 1M.
 
 - Compaction without GpSimd (`_compact_mm`), the same at every Pl: output slot k of a row (k = 4 kp + kt, on partition
   kp) is owned by the partition p whose picks [Cx[p], Cx[p] + cnt[p]) contain k (Cx: the exclusive prefix of the
