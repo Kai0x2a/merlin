@@ -145,10 +145,25 @@ def moe_prefill_dense_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: 
             x, a, n, None, None, gate_full(gate, L), rmask, kernel_router=False, top_k=top_k, scaling=scaling, gath=gath
         )
     T, Hd = h.shape
-    t = moe.prefill_tables_det_balanced(ids, w8, L["local"], W)
+    E_L = L["local"].shape[0]
+    if os.environ.get("ERGO_MOE_PREFILL_BALANCE", "1") == "1":
+        t = moe.prefill_tables_det_balanced(ids, w8, L["local"], W)
+        ie, isrc, ni, sw = t["item_e"], t["item_src"], t["n_items"], t["slot_w"]
+    elif E_L <= 16:
+        lrep = (
+            L["local_rep"]
+            if "local_rep" in L
+            else L["local"].to(torch.float32).view(1, -1).expand(128, -1).contiguous()
+        )
+        ie, isrc, ni, sw = MD._kern("prefill_tables")[2](
+            ids.to(torch.int32), w8.float(), lrep, W=W,
+        )
+    else:
+        t = moe.prefill_tables_dev(ids, w8, None, None, None, L["local"], 0, 1, W, 0, det=True)
+        ie, isrc, ni, sw = t["item_e"], t["item_src"], t["n_items"], t["slot_w"]
     planes = MD._kern("ep_prefill")[2](
-        h, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], t["item_e"], t["item_src"], t["n_items"],
-        dn_qb=bool(L.get("lr")), slot_w=t["slot_w"], planes_bf16=True, x_exact=True, fepi=True,
+        h, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], ie, isrc, ni,
+        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True,
     )
     pv = planes.view(-1, T + 1, Hd)
     routed = pv[0, :T].float() + pv[1, :T].float()
