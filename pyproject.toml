@@ -31,6 +31,10 @@ multimodal = [
     "scipy>=1.11",
     "uvicorn>=0.29",
 ]
+flux3_action = [
+    "msgpack>=1.0",
+    "numpy>=1.24",
+]
 rl = [
     "numpy>=1.24",
 ]
