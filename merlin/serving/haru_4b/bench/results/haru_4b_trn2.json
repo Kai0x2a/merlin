@@ -1,0 +1,65 @@
+[
+  {
+    "project": "serving/haru_4b",
+    "workload": "duplex-c1-1core-4k",
+    "hardware": "trn2.3xlarge (1/4 LNC2 core, 24 GiB HBM)",
+    "date": "2026-12-07",
+    "commit": "feat/haru-4b-trn2",
+    "run_id": "trn2-c1",
+    "primary_metric": "step_p50_ms",
+    "primary_value": 38.8,
+    "valid": true,
+    "accuracy_gate": "pass",
+    "notes": "C=1 full-duplex (LM 29.7ms + enc 4.6ms + dec 4.6ms; 3.43x faster than 133.3ms budget; 6/6 top-1 parity)",
+    "metrics": {
+      "lm_and_head_p50_ms": 29.66,
+      "codec_encode_p50_ms": 4.55,
+      "codec_decode_p50_ms": 4.59,
+      "total_step_p50_ms": 38.83,
+      "tensors_gib": 9.995,
+      "max_seq": 4096
+    }
+  },
+  {
+    "project": "serving/haru_4b",
+    "workload": "duplex-realtime-4core-4k",
+    "hardware": "trn2.3xlarge (1x Trn2 chip / 4 LNC2, 96 GiB HBM)",
+    "date": "2026-12-07",
+    "commit": "feat/haru-4b-trn2",
+    "run_id": "trn2-pipe2x2-c80",
+    "primary_metric": "realtime_sessions",
+    "primary_value": 80.0,
+    "valid": true,
+    "accuracy_gate": "pass",
+    "notes": "Pipelined 2x LM (B=40, 111.7ms) + 2x Codec (120.5ms) < 133.3ms budget (663.9 frames/s); DP4 combined C=32 @ 78.3ms",
+    "metrics": {
+      "pipelined_c80_lm_p50_ms": 111.7,
+      "pipelined_c80_codec_p50_ms": 120.5,
+      "pipelined_c80_fps": 663.9,
+      "dp4_combined_c32_p50_ms": 78.34,
+      "max_seq": 4096
+    }
+  },
+  {
+    "project": "serving/haru_4b",
+    "workload": "duplex-max-hbm-4core-4k",
+    "hardware": "trn2.3xlarge (1x Trn2 chip / 4 LNC2, 96 GiB HBM)",
+    "date": "2026-12-07",
+    "commit": "feat/haru-4b-trn2",
+    "run_id": "trn2-dp4-oom",
+    "primary_metric": "max_sessions_before_oom",
+    "primary_value": 256.0,
+    "valid": true,
+    "accuracy_gate": "pass",
+    "notes": "DP4 combined max C=256 (64/core, OOM @ 288); DP4 LM-only max C=320 (80/core, 96.9 GiB peak, KV OOM @ 352)",
+    "metrics": {
+      "dp4_combined_max_c": 256,
+      "dp4_combined_oom_c": 288,
+      "dp4_combined_c256_p50_ms": 335.56,
+      "dp4_lm_only_max_c": 320,
+      "dp4_lm_only_oom_c": 352,
+      "dp4_lm_only_c320_p50_ms": 187.45,
+      "max_seq": 4096
+    }
+  }
+]

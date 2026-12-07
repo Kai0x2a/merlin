@@ -18,6 +18,7 @@ jobs:
       glm5_flash: ${{ steps.filter.outputs.glm5_flash }}
       qwen3_tts: ${{ steps.filter.outputs.qwen3_tts }}
       flux3_action: ${{ steps.filter.outputs.flux3_action }}
+      haru_4b: ${{ steps.filter.outputs.haru_4b }}
       megakernel: ${{ steps.filter.outputs.megakernel }}
       rl: ${{ steps.filter.outputs.rl }}
     steps:
@@ -42,6 +43,8 @@ jobs:
               - 'merlin/serving/qwen3_tts/**'
             flux3_action:
               - 'merlin/serving/flux3_action/**'
+            haru_4b:
+              - 'merlin/serving/haru_4b/**'
             megakernel:
               - 'merlin/serving/qwen3_0_6b/**'
               - 'merlin/serving/qwen3_30b_a3b/**'
@@ -182,3 +185,19 @@ jobs:
           pip install -e ".[dev,flux3_action]"
       - name: Run FLUX 3 Action weightless CPU unit tests (no NKI SDK / no Neuron hardware)
         run: pytest -q merlin/serving/flux3_action/tests
+
+  haru-4b-cpu:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.haru_4b == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and Haru-4B extras
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[dev,haru_4b]"
+      - name: Run Haru-4B weightless CPU unit tests (no NKI SDK / no Neuron hardware)
+        run: pytest -q merlin/serving/haru_4b/tests
