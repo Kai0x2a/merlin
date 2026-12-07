@@ -170,7 +170,7 @@ def test_prefill_bd_opt_in():
             "print(kda.PREFILL_KERNEL, kda.DECODE_IP_SMALL_B, kda.CHAIN_SMALL_B, E.KDA_SLOTS_CHECKED)")
     env = dict(os.environ, GLM_KDA_PREFILL_BD="1", GLM_KDA_DECODE_SMALL_B="1", GLM_KDA_SLOTS_PRECLAMPED="1")
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout
-    assert out.split() == ["kda_prefill_tkg2_bd", "8", "4", "True"]
+    assert out.split()[-4:] == ["kda_prefill_tkg2_bd", "8", "4", "True"]  # SDK images may log to stdout on import
 
 
 def test_prefill_kernels_defined():
