@@ -1,0 +1,79 @@
+# ServingStudioSim unified deployment config for Amazon Ergo C32 (batched DSPARK default, post-b54630c).
+# Directly runnable with ServingStudioSim:
+#   simulator kv-cache <this-file>
+#   simulator dry-run <this-file>
+#   simulator run <this-file>  (point workload.trace_files at a speculative-tagged session-execution-v2 CSV)
+deployment: unified
+workload:
+  trace_files:
+    - trace/smoke.csv
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: [speculative]
+  arrival_mode: trace_timed
+  duration_ms: 900000
+  run_to_end: true
+  request_rate: 1.0
+io:
+  log_dir: /tmp/merlin_sssim/ergo_c32_fp8_dspark
+  log_level: warn
+  quiet: true
+  force_cache_build: false
+  log_output_token_times: false
+  cost_log_mode: stride
+  cost_log_stride_iterations: 16
+pools:
+  main:
+    placement: least-loaded
+    groups:
+      - gpu: "AWS Trainium2 LNC2"
+        replicas: 1
+        arch:
+          type: ergo_neuron_fp8_speculative
+          draft_tokens: 3
+          model_config: model/config/ergo.json
+          fp8: true
+          world: 64
+          attn_tp: 16
+          global_cp: 4
+          moe_dispatch: all_gather
+          moe_tp: 1
+          global_kv_bytes: 1
+          kv_split: true
+          region_granularity: layer
+          block_layers: 1
+          prefill_block_layers: 1
+          prefill_buckets: [1024]
+          decode_buckets: [8, 16, 32]
+          max_model_len: 1048576
+          hbm_reserve_gb: 5.05
+          expert_scale_overhead: 0.03125
+          embed_on_host: true
+          spmd_padding: true
+          # Calibrated to trn2.48xlarge j538 / j571 / j584 (batched DSPARK + b54630c throttle fix)
+          prefill_region_ms: 4.15
+          prefill_moe_ms_per_k: 0.54
+          global_prefill_fixed_ms: 16.6
+          local_prefill_fixed_ms: 2.26
+          decode_moe_ms: 0.45
+          decode_embed_ms: 3.0
+          host_step_ms: 3.0
+          decode_moe_row_ms: 0.0031
+          decode_layer_overhead_ms: 0.78
+          kv_attn_scale: 1.0
+          global_layer_extra_ms: 3.1
+          verify_extra_ms: 35.0
+          drafter_ms: 17.8
+          host_time_scale: 0.28
+          region_device_factor: 1.1052
+          prefill_device_factor: 1.0
+        worker:
+          type: speculative
+          draft_tokens: 3
+          attn_gpu_memory_gb: 25.769803776
+          batch_policy: mix
+          max_batch_tokens: 4352
+          max_prefill_chunk_tokens: 1024
+          max_prefill_chunks_per_partition: 4
+          max_requests_per_partition: 32
+          dp_placement: vllm-least-loaded
+          prefix_host_tier_gb: 1.07
