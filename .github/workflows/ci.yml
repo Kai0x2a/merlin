@@ -19,6 +19,7 @@ jobs:
       qwen3_tts: ${{ steps.filter.outputs.qwen3_tts }}
       flux3_action: ${{ steps.filter.outputs.flux3_action }}
       haru_4b: ${{ steps.filter.outputs.haru_4b }}
+      cosmos3_nano: ${{ steps.filter.outputs.cosmos3_nano }}
       qwen3_8_27b: ${{ steps.filter.outputs.qwen3_8_27b }}
       qwen3_8_flash_next: ${{ steps.filter.outputs.qwen3_8_flash_next }}
       megakernel: ${{ steps.filter.outputs.megakernel }}
@@ -48,6 +49,8 @@ jobs:
               - 'merlin/serving/flux3_action/**'
             haru_4b:
               - 'merlin/serving/haru_4b/**'
+            cosmos3_nano:
+              - 'merlin/serving/cosmos3_nano/**'
             qwen3_8_27b:
               - 'merlin/serving/qwen3_8_27b/**'
             qwen3_8_flash_next:
@@ -193,6 +196,22 @@ jobs:
           pip install -e ".[dev,flux3_action]"
       - name: Run FLUX 3 Action weightless CPU unit tests (no NKI SDK / no Neuron hardware)
         run: pytest -q merlin/serving/flux3_action/tests
+
+  cosmos3-nano-cpu:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.cosmos3_nano == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and Cosmos3-Nano extras
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[dev,cosmos3_nano]"
+      - name: Run Cosmos3-Nano weightless CPU unit tests (no Neuron hardware; diffusers parity skipped)
+        run: pytest -q merlin/serving/cosmos3_nano/tests
 
   haru-4b-cpu:
     needs: changes

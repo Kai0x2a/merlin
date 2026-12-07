@@ -37,6 +37,7 @@ Validated benchmark scorecards across all stacks are tracked in [`docs/LEADERBOA
 | Model | Task / Architecture | Path | Key Features | Hardware | Validated Result |
 |---|---|---|---|---|---|
 | **FLUX 3 Action (DROID)** | World Action Model (7B DiT, BF16) | [`merlin/serving/flux3_action/`](merlin/serving/flux3_action/) | OpenPI / RoboLab WebSocket server, VAE + text cache, single-launch NKI megakernel with `FLUX3_TP=4` | 1 NeuronCore / `trn2.3xlarge` | **755 ms** e2e p50 (`TP=4`), **2.03 s** e2e p50 (`TP=1`; DiT **5.60×** vs. baseline) |
+| **Cosmos3-Nano** | Omnimodal World Model (16B MoT AR + diffusion, BF16) | [`merlin/serving/cosmos3_nano/`](merlin/serving/cosmos3_nano/) | `TP=4` backbone with prompt K/V reuse across denoising steps, diffusers host pipeline (bring-up) | `trn2.3xlarge` | T2I 256p 35-step denoise **2.72 s**, Reasoner decode **11.5 ms/token** (C1) |
 | **pi0.5** | Vision-Language-Action Policy (VLA, BF16) | [`merlin/serving/pi05/`](merlin/serving/pi05/) | Single-launch NKI megakernel | 1 NeuronCore | **27.074 ms** p50 (**1.42×** vs. baseline) |
 | **Waypoint-1.5-1B** | World Model (BF16) | [`merlin/serving/waypoint1_5_1b/`](merlin/serving/waypoint1_5_1b/) | Single-launch NKI megakernel | 1 NeuronCore | **612.899 ms** p50 |
 
