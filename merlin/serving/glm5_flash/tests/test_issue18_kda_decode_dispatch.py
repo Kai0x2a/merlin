@@ -1,13 +1,12 @@
-"""Issue 18 (CPU): KDA decode small-batch dispatch, the hoisted slot clamp and the paired-Schur prefill kernel, all
-opt-in until the full-machine gate (GLM_KDA_DECODE_SMALL_B, GLM_KDA_SLOTS_PRECLAMPED, GLM_KDA_PREFILL_BD; off: main's
-paths). The tests below check the defaults and the opt-in behaviour (the flags' module constants monkeypatched).
+"""Issue 18 (CPU): KDA decode small-batch dispatch, the paired-Schur prefill kernel (both served by default; bitwise
+the replaced kernels), and the opt-in hoisted slot clamp (`GLM_KDA_SLOTS_PRECLAMPED=1`, default off).
 
 - `kda.served_ip_kernel_name`: the served one-row in-place kernel is "ip_n" (stage B + one partial staging slot per
-  o_proj chunk) at B <= DECODE_IP_SMALL_B and "ip_q" above (j22: ip_q is 4.3 us slower than ip at B 8, 14.9 us faster
-  at B 16; device: ip_n 8.7 / 8.9 / 2.6 us faster than ip at B 2 / 4 / 8; bitwise the same outputs).
+  o_proj chunk) at B <= DECODE_IP_SMALL_B (8) and "ip_q" above (j22: ip_q is 4.3 us slower than ip at B 8, 14.9 us
+  faster at B 16; device: ip_n 8.7 / 8.9 / 2.6 us faster than ip at B 2 / 4 / 8; bitwise the same outputs).
 - `kda.decode_slots(clamped=True)`: the engine's pre-checked int32 slots go to the kernel without the per-layer clamp;
   the engine checks them on the host once per step (`engine.check_kda_slots`) and its KDA sites pass
-  `slots_clamped=engine.KDA_SLOTS_CHECKED`.
+  `slots_clamped=engine.KDA_SLOTS_CHECKED` (`GLM_KDA_SLOTS_PRECLAMPED=1`).
 - `kda.chain_kernel`: the pair / quad verify kernels run on stage B's queues (+ N) at B <= CHAIN_SMALL_B (4: the solo
   verify's live block; device: -12 us per call, bitwise), ip_q above.
 """
@@ -36,22 +35,14 @@ class _Rec:
         return torch.zeros(2, B, 8), torch.zeros(B, 3), torch.zeros(B, 2)
 
 
-@pytest.fixture
-def small_b(monkeypatch):
-    """GLM_KDA_DECODE_SMALL_B=1's constants."""
-    monkeypatch.setattr(kda, "DECODE_IP_SMALL_B", 8)
-    monkeypatch.setattr(kda, "CHAIN_SMALL_B", 4)
-
-
-def test_flags_default_off():
+def test_issue18_defaults():
     import os
-    if any(os.environ.get(f, "0") == "1" for f in ("GLM_KDA_DECODE_SMALL_B", "GLM_KDA_SLOTS_PRECLAMPED",
-                                                    "GLM_KDA_PREFILL_BD")):
-        pytest.skip("an issue 18 flag is set in this environment")
-    assert kda.DECODE_SMALL_B_ON is False and kda.DECODE_IP_SMALL_B == 0 and kda.CHAIN_SMALL_B == 0
-    assert kda.PREFILL_KERNEL == "kda_prefill_tkg2"
-    assert E.KDA_SLOTS_CHECKED is False
-    assert kda.served_ip_kernel_name(4) == "ip_q" and kda.served_ip_kernel_name(8) == "ip_q"
+    assert kda.DECODE_IP_SMALL_B == 8 and kda.CHAIN_SMALL_B == 4
+    assert kda.PREFILL_KERNEL == "kda_prefill_tkg2_bd"
+    assert kda.served_ip_kernel_name(4) == "ip_n" and kda.served_ip_kernel_name(8) == "ip_n"
+    assert kda.served_ip_kernel_name(16) == "ip_q"
+    if os.environ.get("GLM_KDA_SLOTS_PRECLAMPED", "0") != "1":
+        assert E.KDA_SLOTS_CHECKED is False
 
 
 @pytest.fixture
@@ -69,7 +60,7 @@ def stub(monkeypatch):
 
 
 @pytest.mark.parametrize("B,name", [(1, "ip_n"), (4, "ip_n"), (8, "ip_n"), (16, "ip_q"), (32, "ip_q"), (None, "ip_q")])
-def test_served_kernel_by_batch(small_b, B, name):
+def test_served_kernel_by_batch(B, name):
     assert kda.DECODE_IP_KERNEL == "ip_q" and kda.DECODE_IP_SMALL_B == 8
     assert kda.served_ip_kernel_name(B) == name
 
@@ -83,7 +74,7 @@ def test_small_b_off_and_explicit_kernel(monkeypatch):
         assert kda.served_ip_kernel_name(4) == name and kda.served_ip_kernel_name(32) == name
 
 
-def test_in_place_dispatches_on_batch(stub, small_b):
+def test_in_place_dispatches_on_batch(stub):
     conv, ssm = torch.zeros(20, 4), torch.zeros(20, 4)
     for B in (8, 16):
         kda.kda_decode_in_place(torch.zeros(B, 4), {}, conv, ssm, torch.arange(B, dtype=torch.int32))
@@ -130,7 +121,7 @@ def test_chain_small_b_opt_in(stub, monkeypatch):
     assert [(t, b) for t, b, *_ in stub] == [("kda_decode_fused_tkg_ip_b_quad", 8), ("ip_q_quad", 16)]
 
 
-def test_chain_opt_in_small_b_is_four(stub, small_b, monkeypatch):
+def test_chain_default_small_b_is_four(stub, monkeypatch):
     assert kda.CHAIN_SMALL_B == 4
     _chain_stubs(monkeypatch, stub)
     conv, ssm = torch.zeros(9, 4), torch.zeros(9, 4)
@@ -155,22 +146,22 @@ def test_small_b_kernels_are_stage_b_plus_n():
     assert kda.ip_kernel("ip_n") is kda._FUSED_K_IP_N
 
 
-def test_prefill_bd_opt_in():
-    """Issue 18: GLM_KDA_PREFILL_BD=1 swaps impl "nki"'s kernel (and the NKI-front impls' core) for tkg2_bd (bitwise
-    tkg2 on device); it is always reachable by name as impl "nki2_bd"; the s16 / ScalarE-scale forms stay named."""
+def test_prefill_bd_default_and_slots_opt_in():
+    """Issue 18: impl "nki" serves tkg2_bd by default (nki2_as stays named as control); GLM_KDA_SLOTS_PRECLAMPED=1
+    remains opt-in for the hoisted host slot check."""
     import os
     import subprocess
     import sys
+    assert kda.PREFILL_KERNEL == "kda_prefill_tkg2_bd"
     assert kda.PREFILL_KERNEL_NAMES["nki2_bd"] == "kda_prefill_tkg2_bd"
     assert kda.PREFILL_KERNEL_NAMES["nki2_vs"] == "kda_prefill_tkg2_vs"
     assert kda.PREFILL_KERNEL_NAMES["nki2_as"] == "kda_prefill_tkg2"
     assert kda.PREFILL_KERNEL_NAMES["nki2_s16"] == "kda_prefill_tkg2_s16"
-    code = ("from merlin.serving.glm5_flash.neuron.ops import kda; "
-            "from merlin.serving.glm5_flash.neuron.engine import engine as E; "
-            "print(kda.PREFILL_KERNEL, kda.DECODE_IP_SMALL_B, kda.CHAIN_SMALL_B, E.KDA_SLOTS_CHECKED)")
-    env = dict(os.environ, GLM_KDA_PREFILL_BD="1", GLM_KDA_DECODE_SMALL_B="1", GLM_KDA_SLOTS_PRECLAMPED="1")
+    code = ("from merlin.serving.glm5_flash.neuron.engine import engine as E; "
+            "print(E.KDA_SLOTS_CHECKED)")
+    env = dict(os.environ, GLM_KDA_SLOTS_PRECLAMPED="1")
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout
-    assert out.split()[-4:] == ["kda_prefill_tkg2_bd", "8", "4", "True"]  # SDK images may log to stdout on import
+    assert out.split()[-1:] == ["True"]
 
 
 def test_prefill_kernels_defined():
