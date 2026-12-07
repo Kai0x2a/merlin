@@ -22,3 +22,14 @@ Hardware-verified pitfalls discovered during the `higurashi-ai/Haru-4B` bring-up
 
 6. **Sysfs logical-to-physical NeuronCore mapping on `trn2.3xlarge`:**
    - `NEURON_RT_VISIBLE_CORES=0` does not always map to physical cores `0,1` (observed on physical cores `4,5`). Aggregate across all 8 physical cores of `neuron0` for accurate HBM accounting.
+
+7. **NKI FP32 `nc_matmul` expansion & pure-VectorE/GpSimd traps (`neuron/nki_gdn.py`):**
+   - On Trainium2, `nc_matmul` with `nl.float32` operands expands ~3.7x on TensorE (`1.04 ms` device time at `B=48`, 96% TensorE active); `nl.tfloat32` is rejected by `nisa.matmul` MLIR verification (`!nisa.float32r`); moving 128×128 contractions to VectorE + GpSimd was 2x slower (`4.0 ms` at `B=80`) because GpSimd has low throughput.
+   - **Resolution:** Keep recurrent state `S` in full IEEE FP32 while casting TensorE matmul operands (`S`, `k`, `mv`, `u`) to `nl.float16` (10-bit mantissa, FP32 PSUM accumulation). Hits `0.58 ms` at `B=48` and `0.86 ms` at `B=80` with `s_max_err <= 3.16e-4`.
+
+8. **NKI 4-partition softmax under-utilization (`neuron/nki_attn.py`):**
+   - Running GQA (`rep=4`) softmax over `[4, 4096]` used only 4/128 VectorE partitions (3.1%), bottlenecking at `3.86 ms` VectorE time at `B=80` (`226 GB/s`).
+   - **Resolution:** Quadrant-pack all 4 query heads into `[128 (4×32 tiles), 128 (s_tile)]` with all reductions/broadcasts anchored at partition 0 (avoiding cross-quadrant AP conflicts `[NCC_IIGCA117]`). Cut `B=80` `nki_attn` from `5.93 ms` → **`2.98 ms` (`451 GB/s`)**.
+
+9. **NKI channels-last `[B, T, C]` Codec slower than `[B, C, T]` shift-mul-add (`codec.py`):**
+   - Rewriting the entire VibeVoice Codec in `[B, T, C]` eliminated per-block transposes but regressed `B=24` from `59.0 ms` to `65.4 ms` because `neuronx-cc` lowers 7-tap depthwise shift-mul-add more efficiently with contiguous `T` (`[B, C, T]`). Keeping `[B, C, T]` with depthwise shift-mul-add + matmul downsampling won at every batch size (`B=24`: `59.0 ms`, `B=32`: `91.1 ms`, `B=48`: `128.5 ms`).

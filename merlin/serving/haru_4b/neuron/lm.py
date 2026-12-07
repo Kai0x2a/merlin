@@ -23,6 +23,8 @@ import torch.nn.functional as F
 from torch import nn
 
 from ..config import HaruConfig
+from .nki_attn import is_nki_attn_available, make_slots_q, run_nki_gqa_decode
+from .nki_gdn import is_nki_gdn_available, run_nki_gdn_rec
 from .runtime import compile_fn
 
 BF16 = torch.bfloat16
@@ -272,6 +274,8 @@ class HybridBlock4Step(nn.Module):
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
         self.register_buffer("slots", torch.arange(max_seq, dtype=torch.long), persistent=False)
+        if max_seq == 4096:
+            self.register_buffer("slots_q", make_slots_q(max_seq), persistent=False)
 
     def _all_reduce(self, x: torch.Tensor) -> torch.Tensor:
         if self.tp_size > 1:
@@ -356,6 +360,178 @@ class HybridBlock4Step(nn.Module):
         g_up = F.linear(m_in, gate_up)
         gate, up = g_up.split(self.inter, dim=-1)
         m_out = self._all_reduce(F.linear(F.silu(gate) * up, down_proj))
+        return x + m_out
+
+    def gdn_pre_nki(
+        self,
+        x: torch.Tensor,
+        active_mask: torch.Tensor,
+        conv_state: torch.Tensor,
+        in_ln: torch.Tensor,
+        in_proj: torch.Tensor,
+        conv_w: torch.Tensor,
+        neg_exp_a: torch.Tensor,
+        dt_bias: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        b = x.shape[0]
+        h = _rms_norm_fp32_gain(x, in_ln, self.eps)
+        proj = F.linear(h, in_proj)
+        qkv, z, b_in, a_in = proj.split([self.conv_dim, self.val_dim, self.hv, self.hv], dim=-1)
+
+        conv_in = torch.cat([conv_state, qkv.unsqueeze(-1)], dim=-1)
+        conv_new = torch.where(active_mask[:, None, None], conv_in[..., 1:], conv_state)
+        conv_state.copy_(conv_new)
+        mixed = F.silu((conv_in * conv_w.unsqueeze(0)).sum(dim=-1))
+
+        q, k, v = mixed.split([self.key_dim, self.key_dim, self.val_dim], dim=-1)
+        q_k = q.reshape(b, self.hk, self.dk).float()
+        k_k = k.reshape(b, self.hk, self.dk).float()
+        v = v.reshape(b, self.hv, self.dv).float()
+
+        q_k = q_k * torch.rsqrt((q_k * q_k).sum(dim=-1, keepdim=True) + 1e-6) * self.q_scale
+        k_k = k_k * torch.rsqrt((k_k * k_k).sum(dim=-1, keepdim=True) + 1e-6)
+
+        beta_eff = torch.where(active_mask[:, None], torch.sigmoid(b_in.float()), 0.0)
+        dec_eff = torch.where(active_mask[:, None], torch.exp(neg_exp_a * F.softplus(a_in.float() + dt_bias)), 1.0)
+
+        dot_k = (k_k * q_k).sum(dim=-1)  # [B, Hk]
+        if self.gdn_rep > 1:
+            q_rep = q_k.repeat_interleave(self.gdn_rep, dim=1)
+            k_rep = k_k.repeat_interleave(self.gdn_rep, dim=1)
+            dot = dot_k.repeat_interleave(self.gdn_rep, dim=1)[:, :, None]
+        else:
+            q_rep, k_rep, dot = q_k, k_k, dot_k[:, :, None]
+
+        m_u = -(beta_eff * dec_eff)[:, :, None] * k_rep
+        m_o = dec_eff[:, :, None] * q_rep + dot * m_u
+        w_u = beta_eff[:, :, None] * v
+        w_o = dot * w_u
+
+        hk_nc = self.hk // 2
+        hv_nc = self.hv // 2
+        k_nki = k_k.reshape(b, 2, hk_nc, self.dk).permute(1, 3, 0, 2).contiguous()
+        mv_nki = torch.stack([m_u, m_o], dim=-1).reshape(b, 2, hv_nc, self.dk, 2).permute(1, 3, 0, 2, 4).contiguous()
+        wv_nki = torch.stack([w_u, w_o], dim=-1).reshape(b, 2, hv_nc, self.dv, 2).permute(1, 3, 0, 2, 4).contiguous()
+        dec_nki = dec_eff.reshape(b, 2, hv_nc).permute(1, 0, 2)[:, None, :, :].expand(2, self.dk, b, hv_nc).contiguous()
+        return k_nki, mv_nki, wv_nki, dec_nki, z
+
+    def gdn_rec_nki(
+        self,
+        mem_state: torch.Tensor,
+        k_nki: torch.Tensor,
+        mv_nki: torch.Tensor,
+        wv_nki: torch.Tensor,
+        dec_nki: torch.Tensor,
+    ) -> torch.Tensor:
+        y_nki, mem_new = run_nki_gdn_rec(mem_state, k_nki, mv_nki, wv_nki, dec_nki)
+        mem_state.copy_(mem_new)
+        return y_nki
+
+    def gdn_post_nki(
+        self,
+        x: torch.Tensor,
+        y_nki: torch.Tensor,
+        z: torch.Tensor,
+        norm_w: torch.Tensor,
+        out_proj: torch.Tensor,
+        post_ln: torch.Tensor,
+        gate_up: torch.Tensor,
+        down_proj: torch.Tensor,
+    ) -> torch.Tensor:
+        b = x.shape[0]
+        y = y_nki.permute(2, 0, 3, 1).reshape(b, self.hv, self.dv)
+        return self.gdn_post(x, y, z, norm_w, out_proj, post_ln, gate_up, down_proj)
+
+    def attn_pre_nki(
+        self,
+        x: torch.Tensor,
+        pos: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        in_ln: torch.Tensor,
+        qkv_proj: torch.Tensor,
+        q_norm: torch.Tensor,
+        k_norm: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        b = x.shape[0]
+        h = _rms_norm_fp32_gain(x, in_ln, self.eps)
+        qkv = F.linear(h, qkv_proj)
+        q_dim = 2 * self.nh * self.hd
+        kv_dim = self.nkv * self.hd
+        q_gate, k, v = qkv.split([q_dim, kv_dim, kv_dim], dim=-1)
+
+        q, gate = q_gate.reshape(b, self.nh, 2 * self.hd).split(self.hd, dim=-1)
+        q = _rms_norm_fp32_gain(q, q_norm, self.eps)
+        k = _rms_norm_fp32_gain(k.reshape(b, self.nkv, self.hd), k_norm, self.eps)
+        v = v.reshape(b, self.nkv, self.hd)
+
+        cos = self.rope_cos.index_select(0, pos)[:, None, :]
+        sin = self.rope_sin.index_select(0, pos)[:, None, :]
+        half = self.rotary_dim // 2
+
+        q_rot = q[..., : self.rotary_dim].float()
+        q1, q2 = q_rot[..., :half], q_rot[..., half:]
+        q = torch.cat(
+            [torch.cat([q1 * cos - q2 * sin, q2 * cos + q1 * sin], dim=-1).to(x.dtype), q[..., self.rotary_dim :]],
+            dim=-1,
+        )
+
+        k_rot = k[..., : self.rotary_dim].float()
+        k1, k2 = k_rot[..., :half], k_rot[..., half:]
+        k = torch.cat(
+            [torch.cat([k1 * cos - k2 * sin, k2 * cos + k1 * sin], dim=-1).to(x.dtype), k[..., self.rotary_dim :]],
+            dim=-1,
+        )
+
+        # Write new (k, v) into NKI-layout caches at slot pos[b] before NKI attention reads slot <= pos[b].
+        k_ins = k.reshape(b, self.nkv, 2, 128).permute(0, 1, 3, 2).unsqueeze(-1)  # [B, nkv, 128, 2, 1]
+        k_idx = pos.view(b, 1, 1, 1, 1).expand(b, self.nkv, 128, 2, 1)
+        k_cache.view(b, self.nkv, 128, 2, self.max_seq).scatter_(-1, k_idx, k_ins)
+
+        n_tiles = self.max_seq // 128
+        pos_v = (pos % 128) * n_tiles + (pos // 128)
+        v_idx = pos_v.view(b, 1, 1, 1).expand(b, self.nkv, 1, self.hd)
+        v_cache.view(b, self.nkv, self.max_seq, self.hd).scatter_(2, v_idx, v.unsqueeze(2))
+
+        q_nki = (
+            (q.float() * self.attn_scale)
+            .to(BF16)
+            .reshape(b, 2, self.nkv // 2, self.attn_rep, 2, 128)
+            .permute(1, 5, 0, 2, 4, 3)
+            .contiguous()
+        )
+        pos_nki = pos.float()[None, :].expand(128, b).contiguous()
+        return q_nki, pos_nki, gate
+
+    def attn_kv_nki(
+        self,
+        q_nki: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        pos_nki: torch.Tensor,
+    ) -> torch.Tensor:
+        return run_nki_gqa_decode(q_nki, k_cache, v_cache, pos_nki, self.slots_q)
+
+    def attn_post_nki(
+        self,
+        x: torch.Tensor,
+        o_nki: torch.Tensor,
+        gate: torch.Tensor,
+        o_proj: torch.Tensor,
+        post_ln: torch.Tensor,
+        gate_up: torch.Tensor,
+        down_proj: torch.Tensor,
+    ) -> torch.Tensor:
+        b = x.shape[0]
+        out_flat = o_nki.reshape(b, self.nh * self.hd)
+        gate_flat = gate.reshape(b, self.nh * self.hd)
+        r = self._all_reduce(F.linear(out_flat * torch.sigmoid(gate_flat.float()).to(x.dtype), o_proj))
+        x = x + r
+
+        m_in = _rms_norm_fp32_gain(x, post_ln, self.eps)
+        g_up = F.linear(m_in, gate_up)
+        m_gate, m_up = g_up.split(self.inter, dim=-1)
+        m_out = self._all_reduce(F.linear(F.silu(m_gate) * m_up, down_proj))
         return x + m_out
 
     def _run_gdn_layer(
@@ -617,6 +793,7 @@ class NeuronHaruLM:
         tp_rank: int = 0,
         tp_size: int = 1,
         compile_graphs: bool = True,
+        use_nki: bool = True,
     ):
         self.cfg = cfg
         self.dev = dev
@@ -631,7 +808,26 @@ class NeuronHaruLM:
         self.block_mod = HybridBlock4Step(cfg, max_seq=max_seq, tp_size=tp_size).to(dev).eval()
         self.io_mod = EmbedAndOutputStep(cfg, state).to(dev).eval()
 
-        if compile_graphs and dev.type == "neuron":
+        self.use_nki = bool(
+            use_nki
+            and compile_graphs
+            and dev.type == "neuron"
+            and tp_size == 1
+            and max_seq == 4096
+            and is_nki_gdn_available()
+            and is_nki_attn_available()
+        )
+
+        if self.use_nki:
+            self.gdn_pre_fn = compile_fn(self.block_mod.gdn_pre_nki)
+            self.gdn_rec_fn = compile_fn(self.block_mod.gdn_rec_nki)
+            self.gdn_post_fn = compile_fn(self.block_mod.gdn_post_nki)
+            self.attn_pre_fn = compile_fn(self.block_mod.attn_pre_nki)
+            self.attn_kv_fn = compile_fn(self.block_mod.attn_kv_nki)
+            self.attn_post_fn = compile_fn(self.block_mod.attn_post_nki)
+            self.embed_step = compile_fn(self.io_mod.embed_step)
+            self.output_step = compile_fn(self.io_mod.output_step)
+        elif compile_graphs and dev.type == "neuron":
             # Compile GDN recurrence separately from projections/MLP to prevent SBUF spilling at B >= 4.
             self.gdn_pre_fn = compile_fn(self.block_mod.gdn_pre)
             self.gdn_rec_fn = compile_fn(self.block_mod.gdn_rec)
@@ -655,9 +851,19 @@ class NeuronHaruLM:
         states: list[Block4State] = []
         for _ in range(len(self.blocks)):
             conv = [torch.zeros(b, bm.conv_dim, 3, device=self.dev, dtype=BF16) for _ in range(3)]
-            mem = [torch.zeros(b, bm.hv, bm.dv, bm.dk, device=self.dev, dtype=torch.float32) for _ in range(3)]
-            k_cache = torch.zeros(b, bm.nkv, self.max_seq, bm.hd, device=self.dev, dtype=BF16)
-            v_cache = torch.zeros(b, bm.nkv, self.max_seq, bm.hd, device=self.dev, dtype=BF16)
+            if self.use_nki:
+                mem = [
+                    torch.zeros(b, 2, bm.dk, (bm.hv // 2) * bm.dv, device=self.dev, dtype=torch.float32)
+                    for _ in range(3)
+                ]
+                k_cache = torch.zeros(b, 2, bm.nkv // 2, 128, 2 * self.max_seq, device=self.dev, dtype=BF16)
+                v_cache = torch.zeros(
+                    b, 2, bm.nkv // 2, 128, (self.max_seq // 128) * bm.hd, device=self.dev, dtype=BF16
+                )
+            else:
+                mem = [torch.zeros(b, bm.hv, bm.dv, bm.dk, device=self.dev, dtype=torch.float32) for _ in range(3)]
+                k_cache = torch.zeros(b, bm.nkv, self.max_seq, bm.hd, device=self.dev, dtype=BF16)
+                v_cache = torch.zeros(b, bm.nkv, self.max_seq, bm.hd, device=self.dev, dtype=BF16)
             states.append(Block4State(conv=conv, mem=mem, k_cache=k_cache, v_cache=v_cache))
         return states
 
@@ -671,6 +877,26 @@ class NeuronHaruLM:
         from .runtime import wait
 
         h = x
+        if self.use_nki:
+            for bi, (blk, st) in enumerate(zip(self.blocks, states, strict=True)):
+                for sub in range(3):
+                    gw = blk.gdn[sub]
+                    k_nki, mv_nki, wv_nki, dec_nki, z = self.gdn_pre_fn(
+                        h, active_mask, st.conv[sub], gw.in_ln, gw.in_proj, gw.conv_w, gw.neg_exp_a, gw.dt_bias
+                    )
+                    y_nki = self.gdn_rec_fn(st.mem[sub], k_nki, mv_nki, wv_nki, dec_nki)
+                    h = self.gdn_post_fn(h, y_nki, z, gw.norm_w, gw.out_proj, gw.post_ln, gw.gate_up, gw.down_proj)
+                aw = blk.attn
+                q_nki, pos_nki, gate = self.attn_pre_fn(
+                    h, pos, st.k_cache, st.v_cache, aw.in_ln, aw.qkv_proj, aw.q_norm, aw.k_norm
+                )
+                o_nki = self.attn_kv_fn(q_nki, st.k_cache, st.v_cache, pos_nki)
+                h = self.attn_post_fn(h, o_nki, gate, aw.o_proj, aw.post_ln, aw.gate_up, aw.down_proj)
+                # Drain every 3 blocks (36 ops) to stay well under NRT's 63-deep execution queue cap
+                if bi in (2, 5):
+                    wait(h)
+            return h
+
         for bi, (blk, st) in enumerate(zip(self.blocks, states, strict=True)):
             for sub in range(3):
                 gw = blk.gdn[sub]

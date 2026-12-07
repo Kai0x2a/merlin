@@ -48,8 +48,31 @@ class CausalConv1d(nn.Module):
         if tail:
             x = F.pad(x, (0, self.stride - tail))
         x = torch.cat([state, x], dim=-1)
+        new_state = x[..., x.shape[-1] - self.context :].contiguous()
+        k = self.weight.shape[-1]
+        if self.groups == self.in_channels and self.stride == 1:
+            # Depthwise causal conv: exact shift-multiply-add avoids slow grouped conv1d lowering on Neuron.
+            t_out = x.shape[-1] - (k - 1)
+            w = self.weight[:, 0, :]  # [C, K]
+            y = x[..., 0:t_out] * w[:, 0:1]
+            for ki in range(1, k):
+                y = y + x[..., ki : ki + t_out] * w[:, ki : ki + 1]
+            y = y + self.bias[:, None]
+            return y, new_state
+        if self.groups == 1 and k == 2 * self.stride:
+            # Exact matmul + overlap-add for kernel = 2 * stride downsampling (dual of CausalConvTranspose1d).
+            b, c_in, total_t = x.shape
+            s = self.stride
+            n_blk = total_t // s
+            x_blk = x.reshape(b, c_in, n_blk, s).permute(0, 2, 1, 3).reshape(b, n_blk, c_in * s)
+            w0 = self.weight[:, :, :s].reshape(self.weight.shape[0], c_in * s)
+            w1 = self.weight[:, :, s:].reshape(self.weight.shape[0], c_in * s)
+            h = F.linear(x_blk, torch.cat([w0, w1], dim=0))
+            h0, h1 = h.chunk(2, dim=-1)
+            y = (h0[:, :-1] + h1[:, 1:] + self.bias).transpose(1, 2)
+            return y, new_state
         y = F.conv1d(x, self.weight, self.bias, stride=self.stride, groups=self.groups)
-        return y, x[..., x.shape[-1] - self.context :].contiguous()
+        return y, new_state
 
 
 class CausalConvTranspose1d(nn.Module):
@@ -72,12 +95,11 @@ class CausalConvTranspose1d(nn.Module):
         b, c_in, t_in = x.shape
         s = self.stride
         c_out = self.out_channels
-        # weight: [C_in, C_out, 2*S] -> [C_in, 2*S*C_out] via (c_in, k, c_out)
         w_mat = self.weight.permute(0, 2, 1).reshape(c_in, 2 * s * c_out)
         y = torch.matmul(x.transpose(1, 2), w_mat).reshape(b, t_in, 2, s, c_out)
-        half0 = y[:, :, 0]  # [B, T_in, S, C_out]
-        half1 = y[:, :, 1]  # [B, T_in, S, C_out]
-        state_t = state.transpose(1, 2).unsqueeze(1)  # [B, 1, S, C_out]
+        half0 = y[:, :, 0]
+        half1 = y[:, :, 1]
+        state_t = state.transpose(1, 2).unsqueeze(1)
         prev_tail = state_t if t_in == 1 else torch.cat([state_t, half1[:, :-1]], dim=1)
         out = (half0 + prev_tail).reshape(b, t_in * s, c_out).transpose(1, 2) + self.bias[:, None]
         new_state = half1[:, -1].transpose(1, 2).contiguous()

@@ -110,7 +110,7 @@ def _launch_dp4_point(
     }
 
 
-def _launch_pipe2x2(checkpoint: str, lm_batch: int, max_seq: int, iters: int) -> dict:
+def _launch_pipe2x2(checkpoint: str, lm_batch: int, max_seq: int, iters: int, codec_mb: int = 24) -> dict:
     """Simultaneous 2x LM cores + 2x Codec cores across all 4 NeuronCores of 1x Trn2."""
     procs: list[tuple[str, int, subprocess.Popen]] = []
     # Cores 0, 1: LM+Head at batch = lm_batch
@@ -153,7 +153,7 @@ def _launch_pipe2x2(checkpoint: str, lm_batch: int, max_seq: int, iters: int) ->
             "st = load_safetensors_state(p)",
             "dev = device(0)",
             f"B = {lm_batch}",
-            "mb = 16 if B % 16 == 0 else 8",
+            f"mb = {codec_mb} if B % {codec_mb} == 0 else (16 if B % 16 == 0 else 8)",
             "n_ch = B // mb",
             "nc = NeuronVibeVoiceCodec(cfg.codec, st, dev, batch_size=mb, compile_graphs=True)",
             "del st",
@@ -227,33 +227,35 @@ def main() -> None:
     ap.add_argument("--checkpoint", default="/home/ec2-user/.cache/haru-4b")
     ap.add_argument("--max-seq", type=int, default=4096)
     ap.add_argument("--iters", type=int, default=20)
-    ap.add_argument("--out-json", default="merlin/serving/haru_4b/bench/sweeps/chip_4core.json")
+    ap.add_argument("--out-json", default="")
     args = ap.parse_args()
 
     results = []
-    # 1. 4x DP Combined real-time sweet spot (B=8/core -> C=32) & max HBM (B=72/core -> C=288)
-    for b, mb in [(1, 1), (8, 8), (64, 16), (72, 8)]:
+    # 1. 4x DP Combined real-time points (C=4, C=64, C=96) & max HBM (C=256)
+    for b, mb in [(1, 1), (16, 16), (24, 24), (64, 16)]:
         print(f"\n[4core] DP4 Combined: per_core_batch={b} (total C={4*b})...", flush=True)
         r = _launch_dp4_point(args.checkpoint, b, args.max_seq, mb, args.iters, lm_only=False)
         print(" ", json.dumps(r), flush=True)
         results.append(r)
 
-    # 2. 4x DP LM-only max HBM (B=80/core -> C=320)
+    # 2. 4x DP LM-only max HBM & real-time (B=80/core -> C=320!)
     print("\n[4core] DP4 LM-only max HBM: per_core_batch=80 (total C=320)...", flush=True)
     r = _launch_dp4_point(args.checkpoint, 80, args.max_seq, 16, args.iters, lm_only=True)
     print(" ", json.dumps(r), flush=True)
     results.append(r)
 
-    # 3. 2x LM + 2x Codec pipelined peak real-time (B=40/core -> C=80 real-time!)
-    print("\n[4core] Pipelined 2x LM + 2x Codec: per_lm_batch=40 (total C=80)...", flush=True)
-    r = _launch_pipe2x2(args.checkpoint, 40, args.max_seq, args.iters)
-    print(" ", json.dumps(r), flush=True)
-    results.append(r)
+    # 3. 2x LM + 2x Codec pipelined peak real-time (C=96 at B=48/LM + 2x24/Codec; C=104 at B=52/LM + 2x26/Codec)
+    for lm_b, cmb in [(48, 24), (52, 26)]:
+        print(f"\n[4core] Pipelined 2x LM + 2x Codec: per_lm_batch={lm_b} (total C={2*lm_b}, codec_mb={cmb})...", flush=True)
+        r = _launch_pipe2x2(args.checkpoint, lm_b, args.max_seq, args.iters, codec_mb=cmb)
+        print(" ", json.dumps(r), flush=True)
+        results.append(r)
 
-    out = Path(args.out_json)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-    print(f"\n[4core] Saved results to {out}")
+    if args.out_json:
+        out = Path(args.out_json)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        print(f"\n[4core] Saved results to {out}")
 
 
 if __name__ == "__main__":

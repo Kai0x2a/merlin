@@ -11,44 +11,42 @@ Self-contained AWS Trainium2 (`trn2.3xlarge`, 1 chip / 4 LNC=2 NeuronCores / 96 
 
 ## Validated Results on `trn2.3xlarge` (Single Trainium2 Chip, BF16, `max_seq=4096`)
 
-### 1. C=1 Parity vs CPU BF16 Reference (6/6 steps, `neuron:0`)
+All results below use our two custom LNC=2 NKI kernels ([`neuron/nki_gdn.py`](neuron/nki_gdn.py), [`neuron/nki_attn.py`](neuron/nki_attn.py)) plus the Neuron-optimized VibeVoice Codec ([`codec.py`](codec.py)).
 
-| Metric | Measured on Trainium2 |
+### 1. C=1 Parity vs CPU BF16 Reference (6 steps, `neuron:0`)
+
+| Metric | Measured on Trainium2 (NKI) |
 |---|---|
-| Top-1 token agreement | **6 / 6 (100%)** |
-| Hidden state cosine similarity | **0.99953 – 0.99997** |
-| MeanFlow audio latent cosine similarity | **0.99934 – 0.99990** |
-| VibeVoice encoder SNR | **44.0 – 53.3 dB** |
-| VibeVoice decoder SNR | **27.2 – 44.1 dB** |
-| C=1 steady-state step latency (1/4 cores) | **38.83 ms p50** (`29.66` LM + `4.55` enc + `4.59` dec) — **3.43x faster than real time** (vs 311 ms CPU) |
+| Hidden state cosine similarity | **0.99965 – 0.99999** |
+| MeanFlow audio latent cosine similarity | **0.99736 – 0.99995** |
+| VibeVoice encoder SNR | **42.9 – 49.5 dB** |
+| VibeVoice decoder SNR | **27.0 – 37.3 dB** |
+| C=1 steady-state step latency (1/4 cores) | **38.39 ms p50** (`29.20` LM + `4.73` enc + `4.56` dec) — **3.47x faster than real time** |
 
-### 2. Single-Core Concurrency Scaling to KV-Cache OOM (1 LNC=2 Core, 24 GiB HBM, `max_seq=4096`)
+### 2. Single-Core LM Concurrency Scaling to KV-Cache OOM (1 LNC=2 Core, 24 GiB HBM, `max_seq=4096`)
 
-| Concurrency `B` | LM-only p50 (ms) | Combined (LM+Codec) p50 (ms) | Combined Real-Time (`<133.3 ms`) | LM-only Tensors (GiB) | Combined Tensors (GiB) |
-|---:|---:|---:|:---:|---:|---:|
-| 1 | 29.04 | **38.83** | Yes | 8.71 | 9.99 |
-| 2 | 34.65 | **47.45** | Yes | 8.89 | 10.17 |
-| 4 | 40.04 | **62.07** | Yes | 9.24 | 10.52 |
-| 8 | 49.78 | **78.55** | Yes | 9.94 | 11.23 |
-| 16 | 99.60 | 148.93 | No (LM-only: Yes) | 11.35 | 12.64 |
-| 24 | 131.48 | — | LM-only: Yes | 12.75 | — |
-| 32 | 155.03 | 244.55 | No | 14.15 | 15.46 |
-| 40 | 111.28 | — | LM-only: Yes | 15.56 | — |
-| 48 | **125.72** | 260.22 | **Max 1-core LM RT** | 16.96 | 18.29 |
-| 64 | 156.31 | **333.13** | No (**Max Combined**) | 19.77 | 21.12 |
-| 72 | 168.72 | OOM (with 4-core) | No | 21.18 | OOM |
-| 80 | **187.38** | **OOM** | No (**Max LM-only**) | 22.58 | **OOM (`status=4`)** |
-| 88 | **OOM** | **OOM** | — | **KV-cache OOM (`status=4`)** | — |
+| Concurrency `B` | Baseline PyTorch LM p50 (ms) | **NKI LM p50 (ms)** | Speedup | LM Real-Time (`<133.3 ms`) | LM Tensors (GiB) |
+|---:|---:|---:|---:|:---:|---:|
+| 1 | 29.04 | **29.11** | 1.00x | Yes | 8.71 |
+| 16 | 99.60 | **55.32** | **1.80x** | Yes | 11.36 |
+| 32 | 155.03 | **71.54** | **2.17x** | Yes | 14.19 |
+| 48 | 125.72 | **89.39** | **1.41x** | Yes | 17.01 |
+| 64 | 156.31 | **106.79** | **1.46x** | Yes | 19.84 |
+| 72 | 168.72 | **115.40** | **1.46x** | Yes | 21.25 |
+| 80 | 187.38 | **123.26** | **1.52x** | **Yes (Max HBM!)** | 22.66 |
+| 88 | OOM | **OOM** | — | — | KV-cache OOM (`status=4`) |
 
 ### 3. Full Single Trainium2 Chip (`trn2.3xlarge`, 4 LNC=2 Cores = 96 GiB HBM, `max_seq=4096`)
 
 | Topology | Total Concurrency `C` | Step p50 (ms) | Real-Time (`<133.3 ms`) | Throughput (frames/s) | KV + GDN State | Notes |
 |---|---:|---:|:---:|---:|---:|---|
-| `DP4 Combined` (`B=1`/core) | **4** | 39.44 | Yes | 102.0 | 0.69 GiB | Lowest latency full-duplex |
-| `DP4 Combined` (`B=8`/core) | **32** | **78.34** | Yes | 411.4 | 5.54 GiB | Max DP4 real-time (power-of-2) |
-| **`Pipe 2x LM + 2x Codec`** | **80** | **120.50** | **Yes** | **663.9** | 13.84 GiB | **Peak real-time on 1x Trn2** (`111.7 ms` LM / `120.5 ms` Codec) |
-| `DP4 Combined` (`B=64`/core) | **256** | 335.56 | No | 764.7 | 44.28 GiB | **Max combined concurrency** (OOM at `C=288`) |
-| `DP4 LM-only` (`B=80`/core) | **320** | 187.45 | No | 1711.9 | 55.35 GiB | **Max LM concurrency** (96.9 GiB peak HBM; KV OOM at `C=352`) |
+| `DP4 Combined` (`B=1`/core) | **4** | 38.95 | Yes | 103.4 | 0.69 GiB | Lowest latency full-duplex |
+| `DP4 Combined` (`B=16`/core) | **64** | **100.54** | Yes | 642.2 | 11.07 GiB | 2x previous DP4 combined RT |
+| **`DP4 Combined` (`B=24`/core)** | **96** | **120.68** | **Yes** | **799.0** | 16.60 GiB | **3x previous DP4 combined RT** (zero pipeline latency!) |
+| `Pipe 2x LM + 2x Codec` (`B=48`/LM) | **96** | 113.95 | Yes | 842.5 | 16.60 GiB | `88.9 ms` LM / `114.0 ms` Codec (`2x24` microbatch) |
+| **`Pipe 2x LM + 2x Codec` (`B=52`/LM)** | **104** | **124.61** | **Yes** | **834.6** | 17.99 GiB | **Peak full-duplex RT on 1x Trn2** (`93.6 ms` LM / `124.6 ms` Codec) |
+| `DP4 Combined` (`B=64`/core) | **256** | 287.16 | No | 910.9 | 44.28 GiB | **Max combined concurrency** (OOM at `C=288`) |
+| **`DP4 LM-only` (`B=80`/core)** | **320** | **128.88** | **Yes** | **2542.7** | 55.35 GiB | **All 320 HBM-fitting LM sessions real-time** (KV OOM at `C=352`) |
 
 ## Quickstart
 

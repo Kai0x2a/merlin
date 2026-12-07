@@ -18,7 +18,9 @@ merlin/serving/haru_4b/
 ├── static/index.html  # Single-file WebAudio full-duplex browser demo client
 ├── neuron/
 │   ├── runtime.py     # libtorch-neuronx-lite native backend + sysfs HBM reader
-│   ├── lm.py          # Split-GDN + BF16-KV static-shape compiled LM + MeanFlow Head
+│   ├── nki_gdn.py     # Fused LNC=2 NKI GatedDeltaNet recurrence (FP16-matmul + FP32 state)
+│   ├── nki_attn.py    # Fused LNC=2 NKI Flash-Decoding GQA (quadrant-packed 128x128 softmax)
+│   ├── lm.py          # NKI + Split-GDN/Attn static-shape compiled LM + MeanFlow Head
 │   ├── codec.py       # Compiled static-shape batched VibeVoice encoder/decoder
 │   ├── engine.py      # HaruNeuronEngine (continuous multi-session slot manager)
 │   └── dp_pool.py     # HaruDPPool (multi-process 4-core data-parallel pool for trn2.3xlarge)
@@ -26,8 +28,7 @@ merlin/serving/haru_4b/
 │   ├── parity_c1.py         # C=1 Trainium2 vs CPU BF16 parity & latency gate
 │   ├── sweep_concurrency.py # Subprocess-isolated concurrency sweep to KV-cache OOM
 │   ├── bench_4core_chip.py  # Simultaneous 4-core DP4 & 2xLM+2xCodec pipelined benchmark
-│   ├── results/             # Merlin Scorecard JSON
-│   └── sweeps/              # Raw sweep JSON captures
+│   └── results/             # Merlin Scorecard JSON (no raw sweep JSONs committed)
 └── tests/
     ├── test_reference_cpu.py
     └── test_server_cpu.py
@@ -35,15 +36,18 @@ merlin/serving/haru_4b/
 
 ## Key Trainium2 Engineering Decisions
 
-1. **Split-GDN Compiled Regions (`neuron/lm.py`):**
-   Haru-4B's 24 GatedDeltaNet layers maintain `[B, 32, 128, 128]` FP32 recurrent states (`2 MiB/layer/session`). Compiling the GDN recurrence inside the same region as the large BF16 input/output/MLP projections caused severe SBUF spilling at `B >= 4` (`386 ms` at `B=4`, `792 ms` at `B=8`). Splitting each GDN layer into three tiny reusable compiled graphs (`gdn_pre`, `gdn_rec`, `gdn_post`) plus one reusable `attn_layer` cut `B=4` LM latency by **9.65x** (`40.0 ms`) and `B=8` by **15.9x** (`49.8 ms`), while reusing just 4 small NEFFs across all 32 layers.
-2. **BF16-in / FP32-accum FullAttention with In-Place KV `scatter_`:**
-   Full-attention layers attend over BF16 `[B, 4, 4096, 256]` KV caches directly on the Tensor Engine (reshaped Q `[B, 4, 4, 256]` to avoid duplicating KV heads), compute scores/softmax in FP32 with strict `slots < pos` masking plus the current token's `(k, v)`, and then update `k_cache`/`v_cache` in-place via `scatter_`. Session resets require zero KV clearing because `slots < pos` masks all old slots.
-3. **Matmul + Overlap-Add `CausalConvTranspose1d` (`codec.py`):**
-   `F.conv_transpose1d` triggers `neuronx-cc` internal compiler error `[NCC_IDLO901]` for `B > 1`. Because VibeVoice uses `kernel = 2 * stride`, rewriting it as a single `matmul` + overlap-add is mathematically exact, avoids the compiler bug, and runs directly on the Tensor Engine (`4.44 ms` decode at `B=1`, `18.85 ms` at `B=16`).
+1. **Fused LNC=2 NKI GatedDeltaNet Recurrence (`neuron/nki_gdn.py`):**
+   `neuron-explorer` showed PyTorch `gdn_rec` (×24 layers) spilled `361 MB/layer` to HBM (`25%` MBU, `52.0 ms` at `B=48`). Our custom LNC=2 NKI kernel stores `S` as `[B, 2, 128 (Dk), 16*128 (Dv)]` FP32 (one contiguous 1 MiB DMA/row/core, triple-buffered), uses `m_u / m_o` algebraic fusion, exploits GQA key sharing (`Hk=16, Hv=32`), and casts TensorE operands to FP16 (10-bit mantissa, FP32 PSUM accum) while preserving full IEEE FP32 recurrent state. Cuts `gdn_rec` from `52.0 ms → 13.8 ms` at `B=48` and `~87 ms → 20.7 ms` at `B=80` (~4x speedup).
+2. **Split FullAttn + Fused LNC=2 NKI Flash-Decoding GQA (`neuron/nki_attn.py`):**
+   Splitting `attn_pre` and `attn_post` out of the full-attention graph eliminates `30.5 ms` of fused-layer SBUF spills. Our custom LNC=2 Flash-Decoding GQA kernel streams full-`S` K (`[B, 2, 2, 128, 2*4096]`) and V (`[B, 2, 2, 128, 32*256]`) in two contiguous 2 MiB DMAs (16 KiB/partition, double-buffered in SBUF), and packs the 4 query heads across all 4 × 32-partition quadrants (`[128, 128]`) so causal masking, single-pass FP32 softmax, and probability transpose use 100% of VectorE/ScalarE — reaching `451 GB/s` (`2.30 ms/L` at `B=48`, `2.98 ms/L` at `B=80`).
+3. **Neuron-Optimized VibeVoice Codec (`codec.py`):**
+   - `CausalConvTranspose1d` (`k = 2*s`): exact `torch.matmul` + overlap-add (avoids `neuronx-cc` `[NCC_IDLO901]` crash at `B > 1`).
+   - Depthwise `CausalConv1d` (`k = 7, groups = C`): exact 7-tap shift-multiply-add on VectorE.
+   - Strided downsampling `CausalConv1d` (`k = 2*s`): exact `F.linear` + overlap-add on TensorE.
+   Cuts `B=24` Codec to `59.0 ms` (`54.2 sessions/core`) and `B=48` from `151.1 ms → 128.5 ms`.
 4. **NRT Execution Queue Management:**
-   Setting `NEURON_RT_XU_COMPUTE_MAX_QUEUED_REQUESTS=63` and inserting a single mid-step `wait(h)` after layer 16 keeps queued launches well below NRT's 63-deep queue cap across 32 layers.
+   Setting `NEURON_RT_XU_COMPUTE_MAX_QUEUED_REQUESTS=63` and inserting two mid-step `wait(h)` drains (blocks 2 and 5, every 36 ops) keeps queued launches safely under NRT's 63-deep queue cap across 96 ops/step.
 5. **Single-Chip Core Allocation (`trn2.3xlarge`, 4 LNC=2 Cores):**
-   - For low-latency balanced serving: `DP4 Combined` (`B=8/core` -> **32 real-time sessions at 78.3 ms**).
-   - For peak real-time concurrency: `Pipelined 2x LM (B=40) + 2x Codec (B=40 in 8-microbatches)` -> **80 real-time full-duplex sessions** (`111.7 ms` LM / `120.5 ms` Codec < `133.3 ms`).
-   - For max HBM-limited concurrency at `max_seq=4096`: `DP4 Combined` holds **256 sessions** (OOM at 288); `DP4 LM-only` holds **320 sessions** (OOM at 352, 96.9 GiB peak chip HBM).
+   - `DP4 Combined` (`B=24/core`): **96 real-time full-duplex sessions at `120.7 ms`** (zero pipeline latency, 3x baseline DP4).
+   - `Pipe 2x LM (B=52) + 2x Codec (2x26)`: **104 real-time full-duplex sessions** (`93.6 ms` LM / `124.6 ms` Codec, `834.6 frames/s`).
+   - `DP4 LM-only` (`B=80/core`): **320 real-time LM+Head sessions at `128.9 ms`** (`2542.7 frames/s`, all HBM-fitting sessions real-time; KV OOM at `C=352`).
