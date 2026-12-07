@@ -1150,22 +1150,47 @@ M <= 2048 keeps ipz either way (`PREFILL_SMALL_M_MIN`; `moe.bf16_twin_served`).
 Device measurements:
 - Setup: trn2.3xlarge, one LNC2 core, standalone NKI -> NEFF -> nrt.
 - Inputs: synthetic FP8 shard (`test_moe_fp8_prefill.synthetic_weights`) at E_L 10.
-- Timing: NRT device us per call, median of 3 interleaved rounds x 10 calls.
-- Every ipr output is bitwise ipz.
+- Timing: NRT device us per call, median of 3 interleaved rounds x 10 calls; repeat seeds agree within 0.1 %.
+- Every ipr output is bitwise ipz. iprbh rel vs ipz (fp32) is 1.7e-3 to 1.8e-3 (crit), 3.0e-3 (random).
+- Routing `crit x s`: CRIT_ROWS (layer 3's critical EP32 rank at M 16384) scaled to M and by s. s 1.6 also fills the copy slot (a skewed layer).
+- `+ cast`: ipz plus the bf16 cast of the fp32 partial that the engine runs after it at M <= 8192. Here it is measured as one DMA cast HBM -> HBM: 166.5 us at M 4096, 317.6 us at M 8192. In the engine it is an XLA op that may fuse with its consumer.
 
-| M, routing (tiles) | ipz | ipr | iprbh (bf16 sh) |
-|---|---|---|---|
-| 2048 crit (10) | 2542.0 | 2907.5 (+14.4 %) | 2742.2 (+7.9 %) |
-| 4096 crit (15) | 3063.3 | 3066.4 (+0.1 %) | 2914.9 (-4.8 %) |
-| 8192 crit (27) | 4270.5 | 3879.5 (-9.2 %) | 3710.1 (-13.1 %) |
-| 2048 random (79) | 9415.4 | 7759.4 (-17.6 %) | 7524.0 (-20.1 %) |
-| 4096 random (150) | 16598.1 | 14197.8 (-14.5 %) | 13822.2 (-16.7 %) |
+| M, routing (tiles) | ipz | ipz + cast | ipr | iprbh | iprbh vs ipz + cast |
+|---|---|---|---|---|---|
+| 2048 crit (10) | 2542.0 | - | 2907.5 (+14.4 %) | 2742.2 (+7.9 %) | - |
+| 4096 crit x 0.5 (10) | 2541.1 | 2707.6 | 2901.8 (+14.2 %) | 2737.4 (+7.7 %) | +1.1 % |
+| 8192 crit x 0.25 (10) | 2540.0 | 2857.6 | 2905.2 (+14.4 %) | 2740.0 (+7.9 %) | -4.1 % |
+| 4096 crit (15) | 3063.3 | 3229.8 | 3066.4 (+0.1 %) | 2914.9 (-4.8 %) | -9.7 % |
+| 8192 crit x 0.5 (15) | 3063.9 | 3381.5 | 3067.3 (+0.1 %) | 2913.0 (-4.9 %) | -13.9 % |
+| 8192 crit x 0.75 (22) | 3743.6 | 4061.2 | 3542.7 (-5.4 %) | 3380.9 (-9.7 %) | -16.8 % |
+| 4096 crit x 1.6 (25) | 3967.9 | 4134.4 | 3723.3 (-6.2 %) | 3555.6 (-10.4 %) | -14.0 % |
+| 8192 crit (27) | 4270.5 | 4588.1 | 3879.5 (-9.2 %) | 3710.1 (-13.1 %) | -19.1 % |
+| 8192 crit x 1.6 (46) | 6075.2 | 6392.8 | 5335.9 (-12.2 %) | 5147.8 (-15.3 %) | -19.5 % |
+| 2048 random (79) | 9415.4 | - | 7759.4 (-17.6 %) | 7524.0 (-20.1 %) | - |
+| 4096 random (150) | 16598.1 | 16764.6 | 14197.8 (-14.5 %) | 13822.2 (-16.7 %) | -17.6 % |
 
-- **Why the sign depends on tiles per slot.** ipr / iprbh run the row loops two tiles at a time (`pair="pad"`, `peel2`), and an odd remainder's second tile runs on the slot's sentinel. A one-tile slot therefore costs about two tiles. Critical-rank-like routing (`crit`: CRIT_ROWS scaled to M) at M 2048 has eight one-tile slots out of nine, so the pairing loses. With more tiles per slot, the two-tile body, the 16-slot ring and (iprbh) hkeep win.
-- **Why the threshold is static in M.** The kernel is fixed per graph (static in M), so the cut is set where realistic routing gains: M 4096 and 8192, the AgentX chunk sizes of 1024 / 2048 rows per group x dp 4. Heavy routing (random, or a skewed layer's critical rank) would also gain at M 2048, but the typical rank there loses.
-- **Why not the unpadded pair form.** `hkeep` needs the two-tile body (`kernel_assert`: "hkeep runs the two-tile body only"), so there is no unpadded hkeep variant (pair=True + hkeep) to take the odd tile alone.
-- **Projection.** The 16-chip replay with `--compare-cost prefill_moe_scale=0.95` (about the M 4096-8192 gain, applied to all prefill MoE) gives AGENTX_UC_C32 +2.1 % tok/s/chip and AGENTX_UC_C1 +1.5 %.
-- **Not verified on this host** (no torch_xla, no checkpoint): the self-test on real shards with the flag, and step times.
+**The kernel time follows the critical rank's tiles, not M.** ipz is 2540-2542 us at 10 tiles for M 2048, 4096 and 8192.
+- ipr / iprbh run the row loops two tiles at a time (`pair="pad"`, `peel2`), and an odd remainder's second tile runs on the slot's sentinel, so a one-tile slot costs two.
+- The break-even is between 10 and 15 critical-rank tiles: iprbh +7.9 % at 10, -4.8 % at 15, -13 % to -15 % at 27-46. ipr breaks even near 15 and wins from about 20.
+- `hkeep` needs the two-tile body (`kernel_assert`: "hkeep runs the two-tile body only"), so there is no unpadded hkeep variant (pair=True + hkeep).
+- The kernel is fixed per graph (static in M), so the flag picks by M. M <= 2048 always runs ipz.
+
+**Which deployments gain.** A MoE layer waits for its critical rank. AGENTX_UC prefills in 2048-row chunks per DP group, i.e. M 8192 gathered rows; past 196,608 tokens of context the chunk is 1024 rows (M 4096).
+- AGENTX_UC_C32 coalesces >= 3 DP groups per prefill step, so its critical rank sees about 22-27 tiles: iprbh -9.7 % to -13 % (-17 % to -19 % with the cast).
+- AGENTX_UC_C1 (one lane) fills one DP group of the 8192 rows, so about 10 tiles: iprbh +7.9 % kernel-only, -4.1 % against ipz + cast. Whether that cast costs its standalone 318 us inside the XLA graph is not known here.
+
+**16-chip replay projection** (`sim.replay --compare-cost prefill_moe_scale=...`). The replay's prefill MoE is ~8.1 ms per layer at a 2048-row chunk, so this routed kernel is ~53 % of it: scale = 1 - 0.53 x (1 - r), or with the cast, (8.1 ms - saved) / 8.1 ms.
+
+| profile / trace | assumption | scale | tok/s/chip | TTFT p50 |
+|---|---|---|---|---|
+| AGENTX_UC_C32 / agentx-long | kernel only (27 tiles, r 0.869) | 0.931 | +2.9 % | -2.7 % |
+| AGENTX_UC_C32 / agentx-long | + cast | 0.892 | +4.4 % | -4.2 % |
+| AGENTX_UC_C1 / c1-long | kernel only (10 tiles, r 1.079) | 1.042 | -1.3 % | +1.7 % |
+| AGENTX_UC_C1 / c1-long | + cast | 0.985 | +0.5 % | -0.6 % |
+
+**Recommendation:** GLM_MOE_PREFILL_SMALL_M=iprbh for AGENTX_UC_C32. Leave it off for AGENTX_UC_C1 until a step-time A/B settles the cast.
+
+**Not verified on this host** (no torch_xla, checkpoint, or real routing dumps): the self-test on real shards with the flag, real per-layer routing, and step times.
 
 **Item 2: `moe_prefill_map_nki.prefill_map`, ruled out as low value (not changed).**
 - j81 NTFF at M 16384: 160-170 us per layer, of which `nonzero_with_count` is 84 us, the token-major HBM bounce 19 us and the back half 24 us. That is 7.1 ms per prefill step over 42 layers, about 1.1 % of the step's prefill MoE time.

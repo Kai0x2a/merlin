@@ -646,8 +646,10 @@ if PREFILL_SMALL_M not in ("", "ipr", "iprbh"):
     raise ValueError(f"GLM_MOE_PREFILL_SMALL_M={PREFILL_SMALL_M!r}: expected '', 'ipr' or 'iprbh'")
 PREFILL_SMALL_M_MAX = 8192
 # M <= PREFILL_SMALL_M_MIN keeps ipz under the flag too: ipr / iprbh pair the tiles ("pad": an odd remainder runs on
-# the slot's sentinel), and at M 2048 most slots have one tile (device, synthetic crit routing, 10 tiles: ipz 2542 us,
-# ipr 2908, iprbh 2742; M 4096 / 15 tiles: 3063 / 3066 / 2915; M 8192 / 27 tiles: 4271 / 3880 / 3710).
+# the slot's sentinel), so they lose while the critical rank has <= ~12 tiles, as at M 2048 (device, critical-rank-like
+# routing: 10 tiles ipz 2540 us / ipr 2905 / iprbh 2740 at any M; 15 tiles 3063 / 3066 / 2914; 27 tiles 4270 / 3880 /
+# 3711). The time follows the tiles, not M: AGENTX_UC_C1's one-group M 8192 chunk is also ~10 tiles, so the flag is
+# recommended for AGENTX_UC_C32 (>= 3 coalesced groups, ~22-27 tiles) only (ops/moe.md "Issue 17").
 PREFILL_SMALL_M_MIN = 2048
 if PREFILL_SMALL_M:
     PREFILL_BY_M = ((PREFILL_SMALL_M_MIN, "fp8_prefill_ipz"), (PREFILL_SMALL_M_MAX, "fp8_prefill_ipr")) + PREFILL_BY_M[1:]
