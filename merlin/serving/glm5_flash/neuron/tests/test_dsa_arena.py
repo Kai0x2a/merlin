@@ -134,6 +134,37 @@ def test_uniform_trips_bitwise_per_block(T, C, start, base, ntok):
     assert torch.equal(o_u, o_b)
 
 
+# ----------------------------------------------------------------------- (a2) GLM_DSA_PREFILL_PIPE, bit for bit
+_PIPE_CODE = (
+    "import hashlib, importlib.util, sys\n"
+    "spec = importlib.util.spec_from_file_location('t_arena', sys.argv[1]); m = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(m)\n"
+    "h = hashlib.sha256()\n"
+    "for T, C, start, base, ntok in [(256, 8192, 2048, 4096, 16384), (256, 8192, 3968, 2048, 16384)]:\n"
+    "    q, lat, sel, pos = m._kernel_inputs(T, C, start, base, ntok, seed=start)\n"
+    "    o, _ = m._run_kernel(q, lat, sel, pos, start, base, C)\n"
+    "    h.update(o.contiguous().view(torch.uint8).numpy().tobytes())\n"
+    "print('HASH', h.hexdigest())\n")
+
+
+def test_head_pipeline_opt_in_bitwise():
+    """GLM_DSA_PREFILL_PIPE (read at import): the software-pipelined head loop is bitwise the default's (two chunks,
+    one off the 2048 grid, so odd / uneven trip counts), in separate processes for the two settings."""
+    import subprocess
+    import sys
+
+    code = "import torch\n" + _PIPE_CODE
+    root = Path(__file__).resolve().parents[5]
+    hashes = []
+    for flag in ("0", "1"):
+        env = dict(os.environ, GLM_DSA_PREFILL_PIPE=flag)
+        out = subprocess.run([sys.executable, "-c", code, str(Path(__file__))], env=env, cwd=root,
+                             capture_output=True, text=True, timeout=3600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        hashes.append(out.stdout.split("HASH")[-1].strip())
+    assert hashes[0] == hashes[1], hashes
+
+
 # --------------------------------------------------------------------------------------------- (d) DMA forms
 def test_kernel_dma_forms():
     import nki.isa as nisa
