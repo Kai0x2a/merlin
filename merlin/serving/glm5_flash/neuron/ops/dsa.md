@@ -923,3 +923,43 @@ bitwise equal to `cp_local_select_ref`; the chunked compaction above measured wi
 two columns here are the same harness.) Not measured: end to end (`8sx1048576`, `spec_16x1048576`), the startup
 self-test `dsa_cp_decode_select` at Pl = CP_SELECT_MAX_POOLS, `decode_ms_by_rows_ctx["8sx1048576"]` / `["16x1048576"]`
 (the remaining items of the gate).
+
+## Long-context prefill attention: head software pipeline (issue #16)
+
+`dsa_prefill_long_nki.dsa_prefill_attn_arena` / `_lse` spend their time in the per-head loop of the superblock
+iteration. Profile of one 128-row block (trn2.3xlarge, one LNC2 core, Hl 8, `neuron-explorer`): TensorE active 73% of
+the time, VectorE 39%, ScalarE 25%, and the PE is power-throttled (`throttle_avg_util_limit` ~0.58). Ablating one piece
+at a time (device time per superblock, 240 us): the work before the heads (arena DMA + keys^T transposes + token bias)
+49 us, the per-head P^T transposes + copies 68 us, logits 26 us, PV 21 us, the rest the softmax chain. The ~24 us per
+head is far above its engines' work: every engine runs its queue in program order, and the per-head chain (logits ->
+tile maxima -> exp -> P^T -> PV) has TensorE wait for each head's softmax (P^T transposes need exp) before the next
+head's logits can start.
+
+- Software-pipelined head loop (default in `dsa_prefill_long_nki._prefill`):
+  head h + 1's logits matmuls (TensorE) are issued before head h's softmax tail, their PSUM evacuation (bias add, tile
+  maxima) after head h's exp, and the softmax / P^T / PV buffers alternate by head parity. Same arithmetic, same order
+  per element: the output is bitwise the unpipelined loop's (NKI simulator and device, packed and unpacked mask, odd /
+  uneven trip counts, `row_tp` 2, the lse variant). SBUF: one more set of the S / P / P^T buffers (~16 KiB per partition).
+- Device (`neuron-bench exec`, NEFF compiled LNC2, T 2048 at the deepest chunk, every block runs all n_sb superblocks,
+  packed mask, p50 per call, Hl 8 / Hl 4):
+
+| C (n_sb) | unpipelined | head-pipelined | |
+|---|---|---|---|
+| 8192 (4), Hl 8 | 8.14 ms | 6.32 ms | -22% |
+| 65,536 (32), Hl 8 | 63.1 ms | 48.4 ms | -23% |
+| 131,072 (64), Hl 8 | 125.9 ms | 96.4 ms | -23% |
+| 262,144 (128), Hl 8 | 251.6 ms | 192.6 ms | -23% |
+| 135,168 (66), Hl 4 | 78.5 ms | 65.1 ms | -17% |
+
+  TensorE is then active 81% of the time (loop steady state ~89%): the loop is PE-bound, so what is left of the gap to
+  the matmul floor is the logits / PV / P^T / keys^T work itself.
+- Dead ends (device, same harness, one block per program, per-superblock time from trips 4 vs 8): double-buffering the
+  per-head buffers alone (`S`, `P`, `P^T`, maxima) without changing the program order: 238 us per superblock, no change
+  (the order is the limit, not the buffers). Interleaving the head loop in program order but evacuating head h + 1's
+  logits before head h's softmax: 225 us (the vector queue then waits on the matmuls). Software pipelining across the
+  superblock iterations (loop unrolled by 2, ping-pong `l_sb` / `lT_sb` / mask / bias buffers, head h's slot after
+  head h interleaving the next superblock's DMA, transposes and bias; an odd trip count's extra superblock dropped by a
+  zero bias scale, the counters clamped for the prefetch past the end): 185 us per superblock, the same as the head
+  pipeline alone (the loop is already PE-bound), for much more code; not kept. A fused compare is irrelevant here.
+- Not done: the 4-key pool-union gather of the issue (plan item 1: it changes the keys the kernel reads, needs the
+  union compaction / gather and per-row masks in `dsa.arena_forward`, and its gain depends on real selection overlap).
