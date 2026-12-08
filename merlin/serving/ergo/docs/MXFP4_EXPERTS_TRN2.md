@@ -48,6 +48,15 @@ So DMA (~90 µs) and TensorE (~153 µs) both overlap under the unpack; the Vecto
 multiply, 88% VectorE active in the profile) is the critical path. Per block of 4 tiles: 6 x 0.68 µs shift+and, 2 ORs,
 4.4 µs multiply. A 25%-storage layout (3 outputs per word, "ext3", timing only, not exact) is 265 µs.
 
+Device check of the subnormal trick (a stand-alone one-op NKI kernel on trn2, not the full expert): a VectorE (and GpSimd)
+`bf16 x bf16` multiply of `E2M1 * 2^-126` bf16 subnormals (all 16 codes, including the +-0.5 code whose exponent field is 0)
+by `(sb + 126) << 7` scales, `sb` in [105, 127], matched the exact `E2M1 * 2^(sb-127)` bf16 bit for bit on 32768 elements,
+so VectorE does not flush bf16 subnormal inputs. The full kernel's numerics were only run in the simulator.
+
+Assumption: E8M0 scale bytes must satisfy `sb <= 128`. `(sb + 126) << 7` is the bf16 bit pattern of `2^(sb-1)`: it is
+`+inf` at `sb = 129` and overflows the signed int16 intermediate for `sb >= 130`. Ergo weight scales are in the
+`sb` ~ [112, 124] range, so this is not hit.
+
 Numerics (simulator, H=4096, `kernel_bench --op moe_mxfp4_probe --backend sim --tiny`): max_abs 5.9e-3 and rel_l2 5.3e-5 (range 5e-5 to 1e-4 across seeds) against the exact MXFP4 reference (the residual is the bf16
 rounding of the hidden activation, as in the FP8 path).
 
