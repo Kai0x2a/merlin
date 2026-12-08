@@ -65,6 +65,9 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
     rng = random.Random(seed)
     events: list[TraceEvent] = []
 
+    if name == "agentx-sticky":
+        # Issue 19: session turnover over-subscribes DP groups -> sticky waits + low-group prefill steps.
+        return build_agentx_sticky_trace(seed)
     if name in ("8k1k-mini", "8k1k-c64", "8k1k-c128"):
         # InferenceX 8k1k closed-loop benchmark: ISL ~ U[0.8*8192, 8192], OSL ~ U[0.8*1024, 1024].
         if name == "8k1k-mini":
@@ -129,7 +132,7 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
     else:
         raise ValueError(
             f"Unknown trace {name!r}; choices: 8k1k-mini, 8k1k-c64, 8k1k-c128, "
-            "agentx-mini, agentx-long, c1-long, 1chip-mini"
+            "agentx-mini, agentx-long, agentx-sticky, c1-long, 1chip-mini"
         )
 
     rid = 1
@@ -154,6 +157,58 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
             prev_rid = rid
             rid += 1
             history = history + _prompt_tokens(rng, delta_len)
+    return events
+
+
+def build_agentx_sticky_trace(
+    seed: int = 42,
+    *,
+    n_lanes: int = 32,
+    sessions: int = 3,
+    turns: int = 24,
+    init_len: tuple[int, int] = (16_384, 49_152),
+    delta_len: tuple[int, int] = (4_608, 18_432),
+    out_len: tuple[int, int] = (320, 1_280),
+    think_s: tuple[float, float] = (0.5, 6.0),
+) -> list[TraceEvent]:
+    """Issue 19: a closed-loop AgentX-like agent workload whose DP prefill packing can be studied in the replay.
+
+    Each of `n_lanes` lanes runs `sessions` agent sessions one after the other; a session is `turns` requests on one
+    growing history (a task prompt of U[init_len] tokens, then each turn appends its tool output / file reads of
+    U[delta_len] tokens and asks for U[out_len] tokens after U[think_s] s of tool time). Turns hit the session's cached
+    prefix (sticky to its DP group), so a turn whose group is full waits although another group may have room: the
+    pattern behind j17 / j37's 2.09 of 4 groups per prefill step and 4.9 s/req sticky wait (issue 19). Token ids are
+    synthetic; the per-session marker keeps sessions' prefixes disjoint.
+
+    The defaults (2,304 requests, ~4 min of CPU) are calibrated so `AGENTX_UC_C32` with MTP k=3 lands near j17 / j37:
+    cache read 91.9% (j: 92.4%), 2.25 groups per prefill step (2.09), real/shape rows 50.5% (53.8%), sticky wait
+    5.08 s/req (4.9) of which 4.56 s/req had another group free. With one session per lane (`sessions=1`) the packing
+    gap stays (2.22 groups, 51.5%) but the sticky wait drops to 1.61 s/req (0.65 free): the free-group wait comes mostly
+    from session turnover."""
+    rng = random.Random(seed)
+    events: list[TraceEvent] = []
+    rid = 1
+    for lane in range(n_lanes):
+        prev_rid: int | None = None
+        for sess in range(sessions):
+            history = [100 + (lane * sessions + sess) % 50_000] + _prompt_tokens(rng, rng.randint(*init_len) - 1)
+            for turn in range(turns):
+                first = prev_rid is None
+                events.append(
+                    TraceEvent(
+                        rid=rid,
+                        arrive_s=lane * 0.25 if first else 0.0,
+                        prompt_ids=list(history),
+                        max_tokens=rng.randint(*out_len),
+                        after_rid=prev_rid,
+                        think_s=0.0 if first else rng.uniform(*think_s),
+                        safe=len(history) - 64,
+                        session_id=lane * sessions + sess,
+                    )
+                )
+                prev_rid = rid
+                rid += 1
+                history = history + _prompt_tokens(rng, rng.randint(*delta_len))
     return events
 
 
@@ -398,6 +453,13 @@ def _print_single(label: str, s: ReplaySummary, stats: dict[str, Any]) -> None:
             f"  prefix_hits={stats['cache_hits']}  host_hits={stats['host_tier_hits']}  "
             f"host_spills={stats['host_tier_spills']}  coalesce_held_iters={stats['held_iters']}  "
             f"unwarmed={stats['unwarmed_shapes']}"
+        )
+    if stats.get("prefill_steps_by_groups") and len(stats["prefill_steps_by_groups"]) > 1:
+        print(
+            f"  dp_packing: prefill_steps_by_groups={stats['prefill_steps_by_groups']}  "
+            f"groups_mean={stats['prefill_groups_mean']:.2f}  real/shape={stats['prefill_real_shape_pct']:.1f}%  "
+            f"sticky_wait={stats['sticky_wait_s_per_req']:.2f} s/req "
+            f"(other group free {stats['sticky_wait_free_group_s_per_req']:.2f})  waited_reqs={stats['sticky_wait_reqs']}"
         )
     tot_bd = sum(s.breakdown_s.values())
     if tot_bd > 0:

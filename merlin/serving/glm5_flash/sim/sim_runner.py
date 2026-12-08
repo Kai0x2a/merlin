@@ -177,6 +177,49 @@ class _ReplicaState:
         return len(self.active_rids) + len(self.held)
 
 
+class _StickyWaitRecorder:
+    """Issue 19: wraps a replica's `PrefixCache.admit` to time, on the replica's virtual clock, how long each request
+    waits for its own (sticky) DP group, and how much of that wait another group of the same replica had a free request
+    slot and arena room for it (the time cross-group prefix migration, `xmove`, could recover). The admission decisions
+    themselves are unchanged (the wrapper only reads `ok` and the cache's pure `_fit_evicting`)."""
+
+    def __init__(self, state: "_ReplicaState") -> None:
+        self.state = state
+        cache = state.sched.cache
+        self._admit = cache.admit
+        self.cache = cache
+        self.open: dict[int, list] = {}  # rid -> [t_first, t_last, other_group_free_at_t_last, free_s]
+        self.waited_reqs = 0
+        self.wait_s = 0.0
+        self.free_s = 0.0
+        cache.admit = self.admit
+
+    def _other_free(self, wait_g: int, need: int, ok) -> bool:
+        for g in range(self.cache.dp):
+            if g != wait_g and ok(g) and self.cache._fit_evicting(g, need)[0] is not None:
+                return True
+        return False
+
+    def admit(self, rid, prompt, salt, pre, need, ok):
+        now = self.state.clock.now_s
+        d = self._admit(rid, prompt, salt, pre, need, ok)
+        rec = self.open.get(rid)
+        if rec is not None and rec[2]:
+            rec[3] += now - rec[1]
+        if d.kind == "wait" and d.group is not None:  # a sticky wait (a deep hit whose group is full)
+            free = self._other_free(d.group, need, ok)
+            if rec is None:
+                self.open[rid] = [now, now, free, 0.0]
+            else:
+                rec[1], rec[2] = now, free
+        elif rec is not None and d.kind != "wait":  # admitted after waiting
+            del self.open[rid]
+            self.waited_reqs += 1
+            self.wait_s += now - rec[0]
+            self.free_s += rec[3]
+        return d
+
+
 class Glm5SimRunner:
     """Multi-replica virtual-clock driver around GLM-5.3-Flash's real `ReplicaScheduler`."""
 
@@ -245,6 +288,8 @@ class Glm5SimRunner:
                 defer_steps=defer_steps,
             )
             self.replicas.append(_ReplicaState(replica_id=r, sched=sched))
+        # Issue 19: sticky-wait accounting (prefix-cache profiles only)
+        self._sticky = [_StickyWaitRecorder(r) for r in self.replicas if r.sched.cache is not None]
 
         # Per-request & aggregate metrics
         self._arrived_s: dict[int, float] = {}
@@ -551,4 +596,30 @@ class Glm5SimRunner:
             "host_tier_spills": host_spills,
             "host_kv_fill_pages": self.host_kv_fills,
             "host_kv_spill_pages": self.host_kv_spills,
+            **self.packing_stats(),
+        }
+
+    def packing_stats(self) -> dict[str, Any]:
+        """Issue 19: DP prefill packing, as the service's /state reports it (`prefill_steps_by_groups`, real / shape
+        rows), and the sticky-group queue wait per completed request (all of it, and the part during which another group
+        of the same replica had a free slot and arena room)."""
+        dp = self.ecfg.dp
+        by_groups = [0] * dp
+        real = shape = 0
+        for r in self.replicas:
+            st = r.sched.stats
+            for i, n in enumerate(st.prefill_steps_by_groups or []):
+                if i < dp:
+                    by_groups[i] += n
+            real += st.prefill_rows_real
+            shape += st.prefill_rows_shape
+        steps = sum(by_groups)
+        done = max(1, self._completed)
+        return {
+            "prefill_steps_by_groups": by_groups,
+            "prefill_groups_mean": round(sum((i + 1) * n for i, n in enumerate(by_groups)) / steps, 3) if steps else 0.0,
+            "prefill_real_shape_pct": round(100.0 * real / shape, 1) if shape else 0.0,
+            "sticky_wait_reqs": sum(x.waited_reqs for x in self._sticky),
+            "sticky_wait_s_per_req": round(sum(x.wait_s for x in self._sticky) / done, 3),
+            "sticky_wait_free_group_s_per_req": round(sum(x.free_s for x in self._sticky) / done, 3),
         }
