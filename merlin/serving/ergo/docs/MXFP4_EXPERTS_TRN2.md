@@ -1,0 +1,49 @@
+# Native MXFP4 routed experts on Trn2: 1-core unpack + matmul probe (issue #46)
+
+**Question.** Can an NKI MXFP4-to-bf16 unpack overlapped with DMA and TensorE approach the production FP8 expert
+(~125-130 µs/expert at decode)? A native MXFP4 expert is 34.03 MiB vs 64.05 MiB FP8 (+7.39 GiB/core of capacity at the
+current shape).
+
+**Code (standalone, default off, nothing in the serving path imports it).**
+`neuron/ops/moe_mxfp4_probe_nki.py` (kernel, LNC2 grid of 2, one program per half of the intermediate dim),
+`neuron/ops/moe_mxfp4_layout.py` (host packing from checkpoint-format `q4`/`s`, x permutation, fp32 oracle),
+`neuron/tests/test_moe_mxfp4_probe.py` (CPU packing round trip, equality with `reference.mxfp4.dequant`, simulator
+check of the kernel against the exact MXFP4 oracle).
+
+## Method
+
+A 4-bit E2M1 code (s, e1, e0, m) is placed so that `r = E2M1 * 2^-126` is a bf16 subnormal (`s<<15 | e<<7 | m<<6`),
+then multiplied by the bf16 scale `2^(sb-1)` = bits `(sb + 126) << 7`. The product is exactly `E2M1 * 2^(sb-127)`, so the
+bf16 weights are exact (no FP8 rounding). The K axis is permuted so one scale tile `[128, N]` serves 32 weight tiles.
+Each int32 word carries 2 lanes x 4 outputs; extraction is 3 direct `shift+and` ops plus a 5-op composite for the
+fourth output (four disjoint translates of the bit mask are impossible), all on VectorE, then one bf16 x bf16
+multiply per block of 4 tiles.
+
+## Results (trn2.3xlarge, LNC2, 1 chip; per expert, both programs, slope over repeated items, `neuron-bench`)
+
+| R (rows/item) | 1 | 4 | 8 | 128 |
+|---|---|---|---|---|
+| MXFP4 compact (this probe) | 392 µs | 395 µs | 396 µs | 416 µs |
+| FP8 control `expert_ffn_tkg` (W-moving) | 194 | 200 | 200 | 222 |
+| FP8 production `moe_ep_decode` (T=32) | ~130 | | | |
+
+Breakdown at R=4: the kernel is VectorE-bound (88% active). Ablations: no weight DMA 366 µs, no extraction 211 µs,
+no scale multiply 327 µs. Per block: 6 x 0.68 µs shift+and, 2 ORs, 4.4 µs multiply per 4 tiles. A 25%-storage layout
+(3 outputs per word, "ext3", timing only, not exact) is 265 µs. DMA alone and TensorE alone are each well under
+200 µs, and there is no HBM contention when 4 cores stream at once.
+
+Numerics (simulator, H=4096): rel_l2 5e-5 to 1e-4 against the exact MXFP4 reference (the residual is the bf16
+rounding of the hidden activation, as in the FP8 path).
+
+## Recommendation
+
+**No-Go as a decode speedup; borderline for capacity only.** The compact format lands at ~400 µs, which is the
+simulator's break-even; the 25%-storage variant (265 µs) is still above the 250 µs "reconsider" line. Cost-only
+`replay` projections: compact +32% C32 decode step (+60% C1), ext3 +17% (+20% C1). The limiting resource is VectorE
+element-wise throughput (bf16 multiply 0.52 ns/element), not DMA or TensorE; the engine would have to do the
+unpack in fewer than ~3 element-wise passes per weight to reach the 250 µs line. The prefill R=128 number (416 µs)
+is about the cost model's 0.42 ms per FP8 item, but was not compared against the production prefill kernel.
+
+Not included: a `kernel_bench` device backend for this op (the host used for the measurements has no
+`libtorch_neuronx_lite`/`wrap_nki`); the numbers above came from `neuron-bench` on compiled NEFFs and are not
+reproducible from the repo alone. A 16-chip simulator run was projected through the cost-only knobs above.
