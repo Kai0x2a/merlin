@@ -18,6 +18,7 @@ Supports overriding individual L1 kernel costs from either:
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -156,6 +157,23 @@ class Glm5CostConfig:
     host_kv_spill_ms_per_page: float = 1.10  # ~3.0 GB/s spill
     host_kv_snap_ms: float = 5.00  # 18.4 MB KDA snapshot DMA per rank
     d2d_copy_ms_per_page: float = 0.35  # device-to-device arena page copy
+    # issue 19 xmove (sim-only): a cross-group prefix migration through per-rank host shm = a spill + a fill per
+    # logical page (1.10 + 0.90) and a snapshot out + in (2 x 5.00)
+    xmove_ms_per_page: float = 2.00
+    xmove_snap_ms: float = 10.00
+
+    # ── Issue 19 option A: a wider-TP layout (tp > 8, e.g. TP16 x DP2) ───────
+    # Each per-rank shape equals the TP8 one at tp / 8 x the rows per group (TP16: 4096-row prefill chunks, 32 verify
+    # rows per group), so a step is priced as the TP8 step of the same per-rank shape (rows / (tp / 8), dp x tp / 8)
+    # times the measured whole-step ratio (j41 step-1 probe, rank-0 warm medians on 32 cores, TP16 / TP8):
+    #   prefill 4096 vs 2048 rows: 1.094 @ 65k, 1.119 @ 131k; verify 32 vs 16 rows: 1.111 @ 32k, 1.154 @ 131k, 1.105 @ 393k
+    # interpolated in log2(context) and held flat past the probed range (wide_tp_extrapolate: continue the last
+    # segment's slope instead); wide_tp_ratio_scale scales every ratio (sensitivity). Host-tier / xmove transfers move
+    # 8 / tp of the bytes per rank (the CP-tp stripe and the KDA heads are split over tp ranks).
+    wide_tp_prefill_ratio: tuple = ((65536, 1.094), (131072, 1.119))
+    wide_tp_verify_ratio: tuple = ((32768, 1.111), (131072, 1.154), (393216, 1.105))
+    wide_tp_ratio_scale: float = 1.0
+    wide_tp_extrapolate: bool = False
 
     @classmethod
     def r13_8k1k(cls) -> "Glm5CostConfig":
@@ -367,7 +385,9 @@ class Glm5CostModel:
         snaps = int(extra.get("host_snap_ops", 0))
         d2d_pages = int(extra.get("d2d_copy_pages", 0))
         return (
-            step.host_kv_fills * c.host_kv_fill_ms_per_page
+            int(extra.get("xmove_pages", 0)) * c.xmove_ms_per_page
+            + int(extra.get("xmove_snaps", 0)) * c.xmove_snap_ms
+            + step.host_kv_fills * c.host_kv_fill_ms_per_page
             + step.host_kv_spills * c.host_kv_spill_ms_per_page
             + snaps * c.host_kv_snap_ms
             + d2d_pages * c.d2d_copy_ms_per_page
@@ -550,7 +570,52 @@ class Glm5CostModel:
             },
         )
 
+    @staticmethod
+    def _ratio_at(points: tuple, ctx: float, extrapolate: bool) -> float:
+        pts = sorted((math.log2(max(1.0, float(c))), float(r)) for c, r in points)
+        x = math.log2(max(1.0, float(ctx)))
+        if len(pts) == 1:
+            return pts[0][1]
+        if x <= pts[0][0]:
+            (x0, y0), (x1, y1) = pts[0], pts[1]
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0) if extrapolate else y0
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            if x <= x1:
+                return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+        (x0, y0), (x1, y1) = pts[-2], pts[-1]
+        return y1 + (y1 - y0) * (x - x1) / (x1 - x0) if extrapolate else y1
+
+    def _price_wide_tp(self, step: StepSummary) -> StepCost:
+        """Issue 19 option A: price a tp > 8 step as the TP8 step of the same per-rank shape x the measured ratio."""
+        c = self.cfg
+        f = c.tp // 8
+        extra = dict(step.extra or {})
+        if step.step_kind == "prefill":
+            if extra.get("shape_t"):
+                extra["shape_t"] = max(1, int(extra["shape_t"]) // f)
+            eq = replace(step, prefill_chunk=max(1, step.prefill_chunk // f), groups_total=step.groups_total * f,
+                         extra=extra)
+            points = c.wide_tp_prefill_ratio
+            ctx = int(extra.get("shape_c") or step.max_context)
+        else:
+            if extra.get("shape_b"):
+                extra["shape_b"] = max(1, int(extra["shape_b"]) // f)
+            eq = replace(step, groups_total=step.groups_total * f, extra=extra)
+            points = c.wide_tp_verify_ratio
+            ctx = int(extra.get("shape_c") or step.max_context)
+        tp8 = Glm5CostModel(replace(c, tp=8, dp=c.dp * f, arena_cp=max(1, c.arena_cp // f)))
+        base = tp8.price_step(eq)
+        ratio = self._ratio_at(points, max(ctx, 1), c.wide_tp_extrapolate) * c.wide_tp_ratio_scale
+        kv_ms = self._kv_ops_ms(step) * 8.0 / c.tp
+        bd = {k: v * ratio for k, v in base.breakdown.items() if k not in ("host_gap", "host_kv_dma")}
+        bd["host_gap"] = base.host_ms
+        bd["host_kv_dma"] = kv_ms
+        return StepCost(device_ms=base.device_ms * ratio, host_ms=base.host_ms, kv_transfer_ms=kv_ms, breakdown=bd)
+
     def price_step(self, step: StepSummary) -> StepCost:
+        if self.cfg.tp > 8:
+            assert self.cfg.tp % 8 == 0, self.cfg.tp
+            return self._price_wide_tp(step)
         if step.step_kind == "prefill":
             return self._price_prefill(step)
         return self._price_decode_or_verify(step)

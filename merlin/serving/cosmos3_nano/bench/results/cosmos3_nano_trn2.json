@@ -1,0 +1,64 @@
+[
+  {
+    "project": "serving/cosmos3_nano",
+    "hardware": "trn2.3xlarge (1x Trn2 chip / 4 LNC2, TP=4, 96 GiB HBM)",
+    "date": "2026-12-07",
+    "commit": "feat/cosmos3-nano",
+    "valid": true,
+    "accuracy_gate": "pass",
+    "workload": "t2i-256p-35step-cfg6",
+    "run_id": "trn2-tp4-e2e-t2i256",
+    "primary_metric": "denoise_s",
+    "primary_value": 2.72,
+    "notes": "35 UniPC steps x CFG 2 through the stock diffusers pipeline, prompt und K/V reused (CPU diffusers BF16: 133 s; same engine without reuse: 4.41 s); final latent 0.26 rel from FP32 trajectory (diffusers BF16: 0.46)",
+    "metrics": {
+      "call_ms_p50": 34.4,
+      "host_s": 0.26,
+      "no_und_reuse_denoise_s": 4.41,
+      "cpu_diffusers_denoise_s": 133.0,
+      "rel_vs_fp32_latent": 0.26
+    }
+  },
+  {
+    "project": "serving/cosmos3_nano",
+    "hardware": "trn2.3xlarge (1x Trn2 chip / 4 LNC2, TP=4, 96 GiB HBM)",
+    "date": "2026-12-07",
+    "commit": "feat/cosmos3-nano",
+    "valid": true,
+    "accuracy_gate": "pass",
+    "workload": "gen-call-t2v-480p-93f",
+    "run_id": "trn2-tp4-parity-gen",
+    "primary_metric": "call_ms_p50",
+    "primary_value": 2676.5,
+    "notes": "one transformer call, 9360 gen tokens (bucket 9472), und K/V cached; rel 1.32e-2 vs diffusers BF16 (CPU BF16 reference 1.0e-2); SOL 288 ms (spec) / 503 ms (measured primitives)",
+    "metrics": {
+      "t2i_256p_call_ms": 33.6,
+      "t2i_480p_call_ms": 79.8,
+      "t2vs_480p_17f_call_ms": 338.9,
+      "rel_vs_diffusers": 0.0132,
+      "cpu_diffusers_call_s": 54.9,
+      "no_und_reuse_call_ms": 3035.1,
+      "sol_spec_ms": 288.0
+    }
+  },
+  {
+    "project": "serving/cosmos3_nano",
+    "hardware": "trn2.3xlarge (1x Trn2 chip / 4 LNC2, TP=4, 96 GiB HBM)",
+    "date": "2026-12-07",
+    "commit": "feat/cosmos3-nano",
+    "valid": true,
+    "accuracy_gate": "pass",
+    "workload": "reasoner-decode-c1",
+    "run_id": "trn2-tp4-ar-decgroup12",
+    "primary_metric": "decode_ms_per_token_p50",
+    "primary_value": 11.5,
+    "notes": "text greedy decode, 12 layers per graph (1 per graph: 15.8 ms); logit cos >= 0.99992 vs FP32, argmax 95/96 (miss = 0.012-logit FP32 tie); 96% of measured-primitive bound, SOL 5.0 ms",
+    "metrics": {
+      "prefill_31tok_ms": 37.7,
+      "decode_ms_p90": 12.8,
+      "logit_cos_vs_fp32_min": 0.99992,
+      "sol_spec_ms": 5.0,
+      "sol_achievable_ms": 11.1
+    }
+  }
+]

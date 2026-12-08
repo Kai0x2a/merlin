@@ -134,6 +134,97 @@ def test_uniform_trips_bitwise_per_block(T, C, start, base, ntok):
     assert torch.equal(o_u, o_b)
 
 
+# ----------------------------------------------------------------------- (a3) GLM_DSA_PREFILL_UNION (issue #16)
+def _union_inputs(T, C, start, seed, row_tp=1):
+    """Correlated selection (a hot pool set shared by the rows, plus a sparse random one) in the kernel's mask order."""
+    g = torch.Generator().manual_seed(seed)
+    P = C // 4
+    pos = (start + torch.arange(T)).to(torch.int32)
+    nvis = (pos + 1) // 4
+    j = torch.arange(P)
+    hot = torch.rand(P, generator=g) < 0.3
+    sel = ((hot[None] & (torch.rand(T, P, generator=g) < 0.7)) | (torch.rand(T, P, generator=g) < 0.003)) \
+        & (j[None] < nvis[:, None])
+    sel[:, 0] |= (nvis > 0) & ~sel.any(1)
+    nblk = T // 128
+    gof = [(b % row_tp) * (nblk // row_tp) + b // row_tp for b in range(nblk)]
+    selg = torch.zeros_like(sel)
+    for b in range(nblk):
+        selg[gof[b] * 128:(gof[b] + 1) * 128] = sel[b * 128:(b + 1) * 128]
+    return sel, selg, pos
+
+
+@pytest.mark.parametrize("T,C,start,row_tp", [(256, 16384, 12000, 1), (512, 8192, 6000, 2), (256, 8192, 6013, 1),
+                                              (1024, 8192, 6000, 2), (2048, 16384, 12000, 2)])  # gof != bof for nblk >= 8
+@pytest.mark.parametrize("packed", [False, True])
+def test_union_prep_reconstructs_selection(T, C, start, row_tp, packed):
+    """The union representation (ids_t, mc, aux) names exactly each row's selected pools plus its open tail keys, the
+    union is ascending, padded slots are masked, and the tile count is the largest block's ceil(|U| / 512)."""
+    sel, selg, pos = _union_inputs(T, C, start, seed=T + start, row_tp=row_tp)
+    base = 2048
+    ids_t, mc, aux, trips = dsa.arena_union_prep(dsa.pack_pools(selg) if packed else selg, pos,
+                                                 torch.tensor([base], dtype=torch.int32), C, row_tp)
+    UT, nblk = C // 2048, T // 128
+    assert ids_t.shape == (nblk * UT, 512) and mc.shape == (T * UT, 64) and trips.shape == (nblk, 1)
+    P = C // 4
+    bits = dsa.unpack_pools(mc.view(T, UT * 64)).view(T, UT * 512)
+    gof = [(b % row_tp) * (nblk // row_tp) + b // row_tp for b in range(nblk)]
+    tiles = 0
+    for b in range(nblk):
+        g = gof[b]
+        slot_pool = (ids_t.view(nblk, UT, 128, 4)[g].permute(0, 2, 1).reshape(UT * 512).long() - base // 4)
+        for i in (0, 7, 127):
+            r, rg = b * 128 + i, g * 128 + i
+            got = torch.zeros(P, dtype=torch.bool)
+            got[slot_pool[bits[rg]]] = True
+            assert torch.equal(got, sel[r]), (b, i)
+            cn = int(aux[r, 1])
+            assert cn == (int(pos[r]) + 1) % 4
+            if cn:
+                assert int(slot_pool[int(aux[r, 0])]) == (int(pos[r]) + 1) // 4
+        u = bits[g * 128:(g + 1) * 128].any(0).nonzero().flatten()
+        assert (slot_pool[u].diff() > 0).all()  # ascending
+        pg = pos.view(nblk, 128)[b]
+        open_pools = (pg[(pg + 1) % 4 > 0] + 1) // 4
+        tiles = max(tiles, -(-int(torch.unique(torch.cat([slot_pool[u], open_pools])).numel()) // 512))
+    assert int(trips[0, 0]) == max(tiles, 1) and (trips == trips[0]).all()
+
+
+@pytest.mark.parametrize("T,C,start,row_tp", [(256, 8192, 6016, 1), (512, 8192, 6000, 2), (1024, 8192, 6000, 2)])
+def test_union_kernel_matches_reference(T, C, start, row_tp):
+    """The pool-union kernel (the NKI CPU simulator, numpy in / out) matches the fp32 reference to 4e-3 and itself
+    bitwise, on a correlated selection whose union needs fewer tiles than the bucket has superblocks."""
+    import ml_dtypes
+    import nki
+
+    from merlin.serving.glm5_flash.neuron.ops.dsa_prefill_long_nki import dsa_prefill_attn_union
+
+    def nb(x):
+        return (x.contiguous().view(torch.int16).numpy().view(ml_dtypes.bfloat16) if x.dtype == torch.bfloat16
+                else x.numpy())
+
+    sel, selg, pos = _union_inputs(T, C, start, seed=T + start, row_tp=row_tp)
+    base, ntok = 2048, 2048 + C + 2048
+    q, lat, _, _ = _kernel_inputs(T, C, start, base, ntok, seed=T)
+    ids_t, mc, aux, trips = dsa.arena_union_prep(selg, pos, torch.tensor([base], dtype=torch.int32), C, row_tp)
+    nsb = C // dsa.ARENA_PAGE
+    f = nki.simulate(nki.jit(dsa_prefill_attn_union))[2]
+    args = (nb(q), nb(lat.view(ntok // dsa.ARENA_PAGE, dsa.ARENA_PAGE * 512)), nb(mc), aux.numpy(), trips.numpy(),
+            ids_t.numpy())
+    o = torch.from_numpy(f(*args, n_sb=nsb, row_tp=row_tp).astype("float32"))
+    o2 = torch.from_numpy(f(*args, n_sb=nsb, row_tp=row_tp).astype("float32"))
+    ref = _reference(q, lat, sel, pos, base, C)
+    assert torch.isfinite(o).all() and _rel(o, ref) <= 4e-3, _rel(o, ref)
+    assert torch.equal(o, o2)
+    assert int(trips[0, 0]) < nsb
+
+
+def test_union_default_off():
+    """Without GLM_DSA_PREFILL_UNION the union caller is not built and arena_prefill_attn takes the scan path."""
+    assert os.environ.get("GLM_DSA_PREFILL_UNION", "0") != "1"
+    assert dsa._ARENA_UNION is None and dsa._ARENA_UNION_OVERRIDE is None
+
+
 # --------------------------------------------------------------------------------------------- (d) DMA forms
 def test_kernel_dma_forms():
     import nki.isa as nisa

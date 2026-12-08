@@ -5,6 +5,9 @@ Raw artifacts and traces stay out of git; only validated scorecards are checked 
 
 | Project | Workload | Primary Metric | Value | Sim Pred (Δ) | Gate | Run | Date | Commit | Notes |
 |---|---|---|---:|---:|---|---|---|---|---|
+| `serving/cosmos3_nano` | `gen-call-t2v-480p-93f` | call_ms_p50 | **2676.5** | — | pass | `trn2-tp4-parity-gen` | 2026-12-07 | `feat/cosmos3-nano` | one transformer call, 9360 gen tokens (bucket 9472), und K/V cached; rel 1.32e-2 vs diffusers BF16 (CPU BF16 reference 1.0e-2); SOL 288 ms (spec) / 503 ms (measured primitives) |
+| `serving/cosmos3_nano` | `reasoner-decode-c1` | decode_ms_per_token_p50 | **11.5** | — | pass | `trn2-tp4-ar-decgroup12` | 2026-12-07 | `feat/cosmos3-nano` | text greedy decode, 12 layers per graph (1 per graph: 15.8 ms); logit cos >= 0.99992 vs FP32, argmax 95/96 (miss = 0.012-logit FP32 tie); 96% of measured-primitive bound, SOL 5.0 ms |
+| `serving/cosmos3_nano` | `t2i-256p-35step-cfg6` | denoise_s | **2.7** | — | pass | `trn2-tp4-e2e-t2i256` | 2026-12-07 | `feat/cosmos3-nano` | 35 UniPC steps x CFG 2 through the stock diffusers pipeline, prompt und K/V reused (CPU diffusers BF16: 133 s; same engine without reuse: 4.41 s); final latent 0.26 rel from FP32 trajectory (diffusers BF16: 0.46) |
 | `serving/ergo` | `agentx-uc-c1` | p90_tok/s/user | **35.1** | — | pass (fr A0/B3) | `j462` | 2026-12-06 | `3e1acea` | C1 pipelined DSPARK (ERGO_DSPARK_AHEAD=1), 99.5% pipelined, 3.1 tok/verify |
 | `serving/ergo` | `agentx-uc-c1` | p90_tok/s/user | **29.3** | — | pass | `j357` | 2026-12-05 | `ergo-j357` | C1 DSPARK S=4 serial verify, block=16, window=32k |
 | `serving/ergo` | `agentx-uc-c32` | tok/s/chip | **489.9** | 493.0 (+0.6%) | pass (fr A0/B2 + needles) | `j490` | 2026-12-06 | `25c7e6f` | Committed FP8 C32 profile + scheduler host-gap fix (6.7 ms gap) |

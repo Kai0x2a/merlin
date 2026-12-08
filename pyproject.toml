@@ -31,6 +31,15 @@ qwen3_tts = [
     "scipy>=1.11",
     "uvicorn>=0.29",
 ]
+cosmos3_nano = [
+    "numpy>=1.24",
+    "safetensors>=0.4",
+]
+cosmos3_nano_ref = [
+    "diffusers>=0.43",
+    "transformers>=4.56",
+    "safetensors>=0.4",
+]
 flux3_action = [
     "msgpack>=1.0",
     "numpy>=1.24",
