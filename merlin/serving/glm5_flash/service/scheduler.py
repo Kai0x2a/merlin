@@ -123,7 +123,8 @@ class DecodeRow(NamedTuple):  # duck-types engine.DecodeRow
     base: int = 0  # AgentX stage 0: the request's arena offset
 
 
-HOST_COPY_KINDS = ("spill", "spill_snap", "fill", "fill_snap")  # plan 6: host-tier ops that move device data
+# plan 6: host-tier ops that move device data (xexport / ximport: issue 19 xmove through host shm, sim-only)
+HOST_COPY_KINDS = ("spill", "spill_snap", "fill", "fill_snap", "xexport", "xexport_snap", "ximport", "ximport_snap")
 TAIL_ROWS = 128  # plan 5: a prefill step whose longest chunk has at most this many rows is a tail step (SchedStats)
 ARENA_PAGE = 2048  # = glmflash.neuron.ops.dsa.ARENA_PAGE (no torch import here): the arena allocation granule
 ARENA_SCRATCH = 2048  # = dsa.ARENA_SCRATCH: tokens [0, 2048) of every arena are the padded rows' scratch
@@ -285,7 +286,8 @@ class ReplicaScheduler:
                                      copy=bool(prefix.get("copy", True)), align=int(prefix.get("align", 64)),
                                      gran=self.gran, host_bytes=int(prefix.get("host_bytes", 0)),
                                      page_bytes=int(prefix.get("page_bytes", 0)),
-                                     snap_bytes=int(prefix.get("snap_bytes", 0)))
+                                     snap_bytes=int(prefix.get("snap_bytes", 0)),
+                                     xmove=bool(prefix.get("xmove", False)))  # (issue 19: sim-only)
             self.space = self.cache.free  # (the cache owns the free lists)
             self.take_snapshots = bool(prefix.get("snapshots", True))
         self.syn = None
@@ -407,7 +409,7 @@ class ReplicaScheduler:
             S = safe_point(s.safe, s.pre, self.cache.align)
             s.snap_at = S if S > d.r and self.take_snapshots else 0
             for op in d.ops:  # the restore's KDA slot: the request's own (its prefill writes KDA slot j 0)
-                self.ops[g].append(op if op[0] not in ("restore", "fill_snap") else (op[0], op[1], self.e.kslot(s.slot, 0)))
+                self.ops[g].append(op if op[0] not in ("restore", "fill_snap", "ximport_snap") else (op[0], op[1], self.e.kslot(s.slot, 0)))
             self.groups[g].append(s)
             self.admit_log.append((s.rid, s.cached, g))
             if self.on_admit is not None:

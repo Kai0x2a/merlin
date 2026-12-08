@@ -65,6 +65,9 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
     rng = random.Random(seed)
     events: list[TraceEvent] = []
 
+    if name == "agentx-sticky":
+        # Issue 19: session turnover over-subscribes DP groups -> sticky waits + low-group prefill steps.
+        return build_agentx_sticky_trace(seed)
     if name in ("8k1k-mini", "8k1k-c64", "8k1k-c128"):
         # InferenceX 8k1k closed-loop benchmark: ISL ~ U[0.8*8192, 8192], OSL ~ U[0.8*1024, 1024].
         if name == "8k1k-mini":
@@ -129,7 +132,7 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
     else:
         raise ValueError(
             f"Unknown trace {name!r}; choices: 8k1k-mini, 8k1k-c64, 8k1k-c128, "
-            "agentx-mini, agentx-long, c1-long, 1chip-mini"
+            "agentx-mini, agentx-long, agentx-sticky, c1-long, 1chip-mini"
         )
 
     rid = 1
@@ -154,6 +157,58 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
             prev_rid = rid
             rid += 1
             history = history + _prompt_tokens(rng, delta_len)
+    return events
+
+
+def build_agentx_sticky_trace(
+    seed: int = 42,
+    *,
+    n_lanes: int = 32,
+    sessions: int = 3,
+    turns: int = 24,
+    init_len: tuple[int, int] = (16_384, 49_152),
+    delta_len: tuple[int, int] = (4_608, 18_432),
+    out_len: tuple[int, int] = (320, 1_280),
+    think_s: tuple[float, float] = (0.5, 6.0),
+) -> list[TraceEvent]:
+    """Issue 19: a closed-loop AgentX-like agent workload whose DP prefill packing can be studied in the replay.
+
+    Each of `n_lanes` lanes runs `sessions` agent sessions one after the other; a session is `turns` requests on one
+    growing history (a task prompt of U[init_len] tokens, then each turn appends its tool output / file reads of
+    U[delta_len] tokens and asks for U[out_len] tokens after U[think_s] s of tool time). Turns hit the session's cached
+    prefix (sticky to its DP group), so a turn whose group is full waits although another group may have room: the
+    pattern behind j17 / j37's 2.09 of 4 groups per prefill step and 4.9 s/req sticky wait (issue 19). Token ids are
+    synthetic; the per-session marker keeps sessions' prefixes disjoint.
+
+    The defaults (2,304 requests, ~4 min of CPU) are calibrated so `AGENTX_UC_C32` with MTP k=3 lands near j17 / j37:
+    cache read 91.9% (j: 92.4%), 2.25 groups per prefill step (2.09), real/shape rows 50.5% (53.8%), sticky wait
+    5.08 s/req (4.9) of which 4.56 s/req had another group free. With one session per lane (`sessions=1`) the packing
+    gap stays (2.22 groups, 51.5%) but the sticky wait drops to 1.61 s/req (0.65 free): the free-group wait comes mostly
+    from session turnover."""
+    rng = random.Random(seed)
+    events: list[TraceEvent] = []
+    rid = 1
+    for lane in range(n_lanes):
+        prev_rid: int | None = None
+        for sess in range(sessions):
+            history = [100 + (lane * sessions + sess) % 50_000] + _prompt_tokens(rng, rng.randint(*init_len) - 1)
+            for turn in range(turns):
+                first = prev_rid is None
+                events.append(
+                    TraceEvent(
+                        rid=rid,
+                        arrive_s=lane * 0.25 if first else 0.0,
+                        prompt_ids=list(history),
+                        max_tokens=rng.randint(*out_len),
+                        after_rid=prev_rid,
+                        think_s=0.0 if first else rng.uniform(*think_s),
+                        safe=len(history) - 64,
+                        session_id=lane * sessions + sess,
+                    )
+                )
+                prev_rid = rid
+                rid += 1
+                history = history + _prompt_tokens(rng, rng.randint(*delta_len))
     return events
 
 
@@ -248,6 +303,17 @@ def _parse_kv(items: list[str]) -> dict[str, Any]:
     return out
 
 
+# Issue 19 option A (glm-agentx-uc-c32 plan 14): each 32-core replica as TP16 x DP2 instead of TP8 x DP4 -- 8 request
+# slots and 32 verify rows per group, every prefill row bucket doubled (4096 chunk, 2048 long, 1024 huge / small: the
+# per-rank shapes of TP8's), the arena CP-16 striped (the same physical pages per rank: 2x the logical tokens per group),
+# 16 half-size KDA snapshot slots per group (the same HBM per rank), coalesce G2 H8. The cost model prices it with the
+# j41 TP16 / TP8 step ratios (Glm5CostConfig.wide_tp_*). `--option-a` / `--compare-option-a` apply both.
+OPTION_A_PROFILE = {"tp": 16, "slots": 9, "rows_per_group": 8, "chunk": 4096, "spec_rows": "32", "arena_cp": 16,
+                    "long_chunk": 2048, "huge_chunk": 1024, "small_prefill": "1024", "coalesce": "2,8",
+                    "kda_snaps": 16}
+OPTION_A_COST = {"tp": 16, "dp": 2, "arena_cp": 16}
+
+
 def _apply_profile_overrides(prof: S.Profile, overrides: dict[str, Any]) -> S.Profile:
     kw: dict[str, Any] = {}
     for k, v in overrides.items():
@@ -277,8 +343,10 @@ def run_replay(
     mtp_k: int | None = None,
     mtp_al: float | None = None,
     max_steps: int = 200_000,
+    xmove: bool = False,
 ) -> tuple[ReplaySummary, dict[str, Any]]:
-    """Replay `trace` through GLM-5.3-Flash's real `ReplicaScheduler` on a virtual clock."""
+    """Replay `trace` through GLM-5.3-Flash's real `ReplicaScheduler` on a virtual clock. xmove: issue 19's cross-group
+    prefix migration on sticky waits (sim-only, `PrefixCache(xmove=True)`)."""
     prof = S.PROFILES[profile_name]
     if profile_overrides:
         prof = _apply_profile_overrides(prof, profile_overrides)
@@ -307,7 +375,7 @@ def run_replay(
     for bp in bench_paths or ():
         cost_model = cost_model.with_bench_rows(bp)
 
-    runner = Glm5SimRunner(prof, cost_model=cost_model, mtp_k=eff_mtp_k, mtp_al=mtp_al)
+    runner = Glm5SimRunner(prof, cost_model=cost_model, mtp_k=eff_mtp_k, mtp_al=mtp_al, xmove=xmove)
 
     ready_queue: list[TraceEvent] = sorted(
         (e for e in trace if e.after_rid is None),
@@ -399,6 +467,14 @@ def _print_single(label: str, s: ReplaySummary, stats: dict[str, Any]) -> None:
             f"host_spills={stats['host_tier_spills']}  coalesce_held_iters={stats['held_iters']}  "
             f"unwarmed={stats['unwarmed_shapes']}"
         )
+    if stats.get("prefill_steps_by_groups") and len(stats["prefill_steps_by_groups"]) > 1:
+        print(
+            f"  dp_packing: prefill_steps_by_groups={stats['prefill_steps_by_groups']}  "
+            f"groups_mean={stats['prefill_groups_mean']:.2f}  real/shape={stats['prefill_real_shape_pct']:.1f}%  "
+            f"sticky_wait={stats['sticky_wait_s_per_req']:.2f} s/req "
+            f"(other group free {stats['sticky_wait_free_group_s_per_req']:.2f})  waited_reqs={stats['sticky_wait_reqs']}"
+            + (f"  xmoves={stats['xmoves']} ({stats['xmoved_pages']} pages)" if stats.get("xmoves") else "")
+        )
     tot_bd = sum(s.breakdown_s.values())
     if tot_bd > 0:
         ranked = sorted(s.breakdown_s.items(), key=lambda kv: -kv[1])
@@ -441,13 +517,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--compare-cost", action="append", default=[], help="Candidate cost override(s) for A/B")
     ap.add_argument("--compare-profile", action="append", default=[], help="Candidate profile override(s) for A/B")
     ap.add_argument("--compare-bench", action="append", default=[], help="Candidate 1-chip L1 bench JSONL file(s)")
+    ap.add_argument("--xmove", action="store_true", help="Issue 19: cross-group prefix migration on sticky waits (sim-only)")
+    ap.add_argument("--compare-xmove", action="store_true", help="Candidate = baseline + --xmove (A/B)")
+    ap.add_argument("--option-a", action="store_true", help="Issue 19 option A: TP16 x DP2 layout (OPTION_A_PROFILE / _COST)")
+    ap.add_argument("--compare-option-a", action="store_true", help="Candidate = baseline + --option-a (A/B)")
     ap.add_argument("--json-out", type=Path, default=None)
     ns = ap.parse_args(argv)
 
     tp = Path(ns.trace)
     trace = load_trace(tp, max_requests=ns.max_requests) if tp.exists() else build_synthetic_trace(ns.trace, seed=ns.seed)
-    base_prof_ov = _parse_kv(ns.profile_override)
-    base_cost_ov = _parse_kv(ns.cost_override)
+    base_prof_ov = {**(OPTION_A_PROFILE if ns.option_a else {}), **_parse_kv(ns.profile_override)}
+    base_cost_ov = {**(OPTION_A_COST if ns.option_a else {}), **_parse_kv(ns.cost_override)}
 
     base, bstats = run_replay(
         ns.profile,
@@ -458,13 +538,15 @@ def main(argv: list[str] | None = None) -> int:
         bench_paths=ns.bench,
         mtp_k=ns.mtp_k,
         mtp_al=ns.mtp_al,
+        xmove=ns.xmove,
     )
     _print_single("Baseline", base, bstats)
     out_obj: dict[str, Any] = {"baseline": {**base.to_dict(), "scheduler": bstats}}
 
-    if ns.compare_cost or ns.compare_profile or ns.compare_bench:
-        cand_prof_ov = {**base_prof_ov, **_parse_kv(ns.compare_profile)}
-        cand_cost_ov = {**base_cost_ov, **_parse_kv(ns.compare_cost)}
+    if ns.compare_cost or ns.compare_profile or ns.compare_bench or ns.compare_xmove or ns.compare_option_a:
+        a_prof, a_cost = (OPTION_A_PROFILE, OPTION_A_COST) if ns.compare_option_a else ({}, {})
+        cand_prof_ov = {**base_prof_ov, **a_prof, **_parse_kv(ns.compare_profile)}
+        cand_cost_ov = {**base_cost_ov, **a_cost, **_parse_kv(ns.compare_cost)}
         cand, cstats = run_replay(
             ns.profile,
             trace,
@@ -474,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
             bench_paths=list(ns.bench) + list(ns.compare_bench),
             mtp_k=ns.mtp_k,
             mtp_al=ns.mtp_al,
+            xmove=ns.xmove or ns.compare_xmove,
         )
         _print_single("Candidate", cand, cstats)
         _print_diff(base, bstats, cand, cstats)
