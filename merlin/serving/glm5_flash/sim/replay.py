@@ -332,8 +332,10 @@ def run_replay(
     mtp_k: int | None = None,
     mtp_al: float | None = None,
     max_steps: int = 200_000,
+    xmove: bool = False,
 ) -> tuple[ReplaySummary, dict[str, Any]]:
-    """Replay `trace` through GLM-5.3-Flash's real `ReplicaScheduler` on a virtual clock."""
+    """Replay `trace` through GLM-5.3-Flash's real `ReplicaScheduler` on a virtual clock. xmove: issue 19's cross-group
+    prefix migration on sticky waits (sim-only, `PrefixCache(xmove=True)`)."""
     prof = S.PROFILES[profile_name]
     if profile_overrides:
         prof = _apply_profile_overrides(prof, profile_overrides)
@@ -362,7 +364,7 @@ def run_replay(
     for bp in bench_paths or ():
         cost_model = cost_model.with_bench_rows(bp)
 
-    runner = Glm5SimRunner(prof, cost_model=cost_model, mtp_k=eff_mtp_k, mtp_al=mtp_al)
+    runner = Glm5SimRunner(prof, cost_model=cost_model, mtp_k=eff_mtp_k, mtp_al=mtp_al, xmove=xmove)
 
     ready_queue: list[TraceEvent] = sorted(
         (e for e in trace if e.after_rid is None),
@@ -460,6 +462,7 @@ def _print_single(label: str, s: ReplaySummary, stats: dict[str, Any]) -> None:
             f"groups_mean={stats['prefill_groups_mean']:.2f}  real/shape={stats['prefill_real_shape_pct']:.1f}%  "
             f"sticky_wait={stats['sticky_wait_s_per_req']:.2f} s/req "
             f"(other group free {stats['sticky_wait_free_group_s_per_req']:.2f})  waited_reqs={stats['sticky_wait_reqs']}"
+            + (f"  xmoves={stats['xmoves']} ({stats['xmoved_pages']} pages)" if stats.get("xmoves") else "")
         )
     tot_bd = sum(s.breakdown_s.values())
     if tot_bd > 0:
@@ -503,6 +506,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--compare-cost", action="append", default=[], help="Candidate cost override(s) for A/B")
     ap.add_argument("--compare-profile", action="append", default=[], help="Candidate profile override(s) for A/B")
     ap.add_argument("--compare-bench", action="append", default=[], help="Candidate 1-chip L1 bench JSONL file(s)")
+    ap.add_argument("--xmove", action="store_true", help="Issue 19: cross-group prefix migration on sticky waits (sim-only)")
+    ap.add_argument("--compare-xmove", action="store_true", help="Candidate = baseline + --xmove (A/B)")
     ap.add_argument("--json-out", type=Path, default=None)
     ns = ap.parse_args(argv)
 
@@ -520,11 +525,12 @@ def main(argv: list[str] | None = None) -> int:
         bench_paths=ns.bench,
         mtp_k=ns.mtp_k,
         mtp_al=ns.mtp_al,
+        xmove=ns.xmove,
     )
     _print_single("Baseline", base, bstats)
     out_obj: dict[str, Any] = {"baseline": {**base.to_dict(), "scheduler": bstats}}
 
-    if ns.compare_cost or ns.compare_profile or ns.compare_bench:
+    if ns.compare_cost or ns.compare_profile or ns.compare_bench or ns.compare_xmove:
         cand_prof_ov = {**base_prof_ov, **_parse_kv(ns.compare_profile)}
         cand_cost_ov = {**base_cost_ov, **_parse_kv(ns.compare_cost)}
         cand, cstats = run_replay(
@@ -536,6 +542,7 @@ def main(argv: list[str] | None = None) -> int:
             bench_paths=list(ns.bench) + list(ns.compare_bench),
             mtp_k=ns.mtp_k,
             mtp_al=ns.mtp_al,
+            xmove=ns.xmove or ns.compare_xmove,
         )
         _print_single("Candidate", cand, cstats)
         _print_diff(base, bstats, cand, cstats)

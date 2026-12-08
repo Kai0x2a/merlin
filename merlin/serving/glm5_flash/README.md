@@ -61,6 +61,8 @@ python3 -m merlin.serving.glm5_flash.sim.replay \
 # Issue 19: reproduce AgentX C32's DP prefill-packing gap (~4 min on CPU; prints a `dp_packing:` line with
 # groups/prefill step, real/shape rows and the sticky wait, incl. the part with another DP group free)
 python3 -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-sticky
+# ... and project issue 19 option B (xmove: migrate a sticky prefix to a free DP group; sim-only, no engine ops yet)
+python3 -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-sticky --compare-xmove
 
 # Verify simulator-vs-silicon calibration checkpoints (16/16 within +-3.5%)
 python3 -m merlin.sim align merlin/serving/glm5_flash/sim/baselines/alignment.json --strict

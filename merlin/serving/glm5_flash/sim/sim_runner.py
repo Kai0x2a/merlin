@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from merlin.serving.glm5_flash.service import settings as S
-from merlin.serving.glm5_flash.service.scheduler import Plan, ReplicaScheduler
+from merlin.serving.glm5_flash.service.scheduler import HOST_COPY_KINDS, Plan, ReplicaScheduler
 from merlin.sim.runner import ReplaySummary, VirtualClock
 from merlin.sim.schema import StepCost, StepCostModel, StepSummary
 
@@ -53,6 +53,8 @@ def summarize_plan(
     spills = 0
     snap_ops = 0
     d2d_copy_pages = 0
+    xmove_pages = 0
+    xmove_snaps = 0
     if plan.ops:
         for gops in plan.ops:
             for op in gops:
@@ -65,6 +67,10 @@ def summarize_plan(
                     snap_ops += 1
                 elif kind == "copy":
                     d2d_copy_pages += len(op[1])
+                elif kind == "xexport":  # issue 19: priced once per migrated page (export + import)
+                    xmove_pages += len(op[3])
+                elif kind == "xexport_snap":
+                    xmove_snaps += 1
 
     if plan.kind == "prefill":
         act = [it for it in plan.items if it is not None]
@@ -89,6 +95,8 @@ def summarize_plan(
                 "shape_c": int(shape[2]),
                 "host_snap_ops": snap_ops,
                 "d2d_copy_pages": d2d_copy_pages,
+                "xmove_pages": xmove_pages,
+                "xmove_snaps": xmove_snaps,
             },
         )
 
@@ -119,6 +127,8 @@ def summarize_plan(
                 "pipelined": pipelined,
                 "host_snap_ops": snap_ops,
                 "d2d_copy_pages": d2d_copy_pages,
+                "xmove_pages": xmove_pages,
+                "xmove_snaps": xmove_snaps,
             },
         )
 
@@ -143,6 +153,8 @@ def summarize_plan(
             "pipelined": pipelined,
             "host_snap_ops": snap_ops,
             "d2d_copy_pages": d2d_copy_pages,
+                "xmove_pages": xmove_pages,
+                "xmove_snaps": xmove_snaps,
         },
     )
 
@@ -235,7 +247,10 @@ class Glm5SimRunner:
         strict_shapes: bool = True,
         wave_quiet_s: float = S.WAVE_QUIET_S,
         wave_cap_s: float = S.WAVE_CAP_S,
+        xmove: bool = False,
     ) -> None:
+        """xmove (issue 19 option B, sim-only): the prefix cache migrates a sticky hit to another DP group with a free
+        slot and room instead of waiting (`PrefixCache(xmove=True)`)."""
         self.prof = prof
         self.mtp_k = prof.mtp_k if mtp_k is None else int(mtp_k)
         self.cost_model = cost_model or Glm5CostModel(Glm5CostConfig.from_profile(prof.name, mtp_k=self.mtp_k))
@@ -265,6 +280,8 @@ class Glm5SimRunner:
             spec = None
 
         pcfg = S.prefix_config(ecfg, prof)
+        if pcfg is not None and xmove:
+            pcfg["xmove"] = True
         if pcfg is not None and pcfg.get("host_bytes"):
             pcfg["page_bytes"], pcfg["snap_bytes"] = host_unit_bytes(tp=ecfg.tp, mtp_k=self.mtp_k)
         coalesce = S.coalesce_config(prof)
@@ -439,7 +456,7 @@ class Glm5SimRunner:
             return []
 
         has_host_copy = bool(
-            plan.ops and any(op[0] in ("spill", "spill_snap", "fill", "fill_snap") for gops in plan.ops for op in gops)
+            plan.ops and any(op[0] in HOST_COPY_KINDS for gops in plan.ops for op in gops)
         )
         pipelined = (
             plan.kind in ("decode", "spec")
@@ -622,4 +639,6 @@ class Glm5SimRunner:
             "sticky_wait_reqs": sum(x.waited_reqs for x in self._sticky),
             "sticky_wait_s_per_req": round(sum(x.wait_s for x in self._sticky) / done, 3),
             "sticky_wait_free_group_s_per_req": round(sum(x.free_s for x in self._sticky) / done, 3),
+            "xmoves": sum(r.sched.cache.stats["xmoves"] for r in self.replicas if r.sched.cache is not None),
+            "xmoved_pages": sum(r.sched.cache.stats["xmoved_pages"] for r in self.replicas if r.sched.cache is not None),
         }

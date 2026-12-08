@@ -156,6 +156,10 @@ class Glm5CostConfig:
     host_kv_spill_ms_per_page: float = 1.10  # ~3.0 GB/s spill
     host_kv_snap_ms: float = 5.00  # 18.4 MB KDA snapshot DMA per rank
     d2d_copy_ms_per_page: float = 0.35  # device-to-device arena page copy
+    # issue 19 xmove (sim-only): a cross-group prefix migration through per-rank host shm = a spill + a fill per
+    # logical page (1.10 + 0.90) and a snapshot out + in (2 x 5.00)
+    xmove_ms_per_page: float = 2.00
+    xmove_snap_ms: float = 10.00
 
     @classmethod
     def r13_8k1k(cls) -> "Glm5CostConfig":
@@ -367,7 +371,9 @@ class Glm5CostModel:
         snaps = int(extra.get("host_snap_ops", 0))
         d2d_pages = int(extra.get("d2d_copy_pages", 0))
         return (
-            step.host_kv_fills * c.host_kv_fill_ms_per_page
+            int(extra.get("xmove_pages", 0)) * c.xmove_ms_per_page
+            + int(extra.get("xmove_snaps", 0)) * c.xmove_snap_ms
+            + step.host_kv_fills * c.host_kv_fill_ms_per_page
             + step.host_kv_spills * c.host_kv_spill_ms_per_page
             + snaps * c.host_kv_snap_ms
             + d2d_pages * c.d2d_copy_ms_per_page

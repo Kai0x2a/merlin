@@ -65,6 +65,21 @@ are reused right after).
   ("fill_snap", hid, kda_slot)     host snapshot -> a request's KDA slot (the scheduler fills the slot), then free hid
   ("hdrop", hid)                   free host entry hid (no device work)
 
+Cross-group prefix migration (issue 19 option B, `xmove`; PrefixCache(xmove=True), off by default and SIM-ONLY:
+`Engine.run_ops` has no xexport / ximport yet and `settings.prefix_config` never turns it on). A request whose deepest
+device hit (r >= STICKY) would wait for its full group G is instead admitted as "xmove" into another group H that has
+a free request slot and arena room (the group with the fewest live requests first, dropping H's LRU idle entries if
+needed): G's ops queue the export of the entry's pages [0, ceil(r / PAGE)) and of its snapshot at r through per-rank
+host shared memory (rank i of H reads rank i of G, so CP stripe residues are kept; chunked like a spill), H's ops the
+import into a fresh extent and the snapshot into the request's KDA slot, prefill from r. An idle source entry is
+dropped (moved: the prefix now lives in H), a live one is kept (forked). Host-tier waits are not migrated.
+  ("xexport", xid, chunk, pages)   G's logical pages -> shm chunk `chunk` of migration xid
+  ("xexport_snap", xid, snap_slot) G's snapshot slot -> shm
+  ("ximport", xid, chunk, pages)   shm chunk -> H's logical pages
+  ("ximport_snap", xid, kda_slot)  shm snapshot -> the request's KDA slot (the scheduler fills the slot), then free xid
+An export must land before its import (the engine would order the two groups' ops); G's pages / snapshot slot may be
+reused right after its export op is queued, as with a spill.
+
 Isolation. Reuse needs token-for-token equality of the prompt up to r (exact LCP on the host ids) and the same salt
 (`cache_salt` of the request, None by default); different sessions of the AgentX corpus differ from their first user
 message on (the per-session `[rid:...]` marker), so they share no snapshot.
@@ -186,7 +201,7 @@ class HostEntry:
 
 @dataclass
 class Decision:
-    kind: str  # "inplace" | "copy" | "miss" | "host" | "wait"
+    kind: str  # "inplace" | "copy" | "miss" | "host" | "xmove" | "wait"
     group: int | None = None
     entry: Entry | None = None  # the request's own extent
     r: int = 0  # reuse point (prefill starts here)
@@ -197,13 +212,14 @@ class Decision:
 class PrefixCache:
     def __init__(self, dp: int, arena_tokens: int, nsnap: int, sticky: int = STICKY, copy: bool = True,
                  align: int = SNAP_ALIGN, gran: int = PAGE, host_bytes: int = 0, page_bytes: int = 0,
-                 snap_bytes: int = 0, host_min: int = HOST_MIN):
+                 snap_bytes: int = 0, host_min: int = HOST_MIN, xmove: bool = False):
         """gran (AgentX stage 3a): the extent granule and the scratch region, a multiple of PAGE: PAGE on a replicated
         arena; a stripe (arena_cp pages) on a CP-striped one, whose logical page p lives on rank p % arena_cp, so
         stripe-aligned extents keep every page copy (src page i -> dst page i) on one rank. A copy op then carries
         up to COPY_PAGES pages per rank (COPY_PAGES x gran / PAGE logical pages).
         host_bytes (plan 2): the host tier's budget per rank (0: off); page_bytes / snap_bytes: the host bytes of one
-        physical arena page / one KDA snapshot on a rank."""
+        physical arena page / one KDA snapshot on a rank. xmove (issue 19, sim-only): migrate a sticky hit to another
+        group instead of waiting (module docstring)."""
         assert gran % PAGE == 0, gran
         assert arena_tokens % gran == 0 and arena_tokens > gran, (arena_tokens, gran)
         assert align % SNAP_ALIGN == 0 and PAGE % align == 0, align
@@ -221,7 +237,7 @@ class PrefixCache:
         self.stats = dict(lookups=0, hits=0, misses=0, inplace=0, copies=0, copied_pages=0, waits=0, prompt_tokens=0,
                           cached_tokens=0, snapshots=0, snapshot_skipped=0, snap_evictions=0, evictions=0,
                           evicted_tokens=0, host_spills=0, host_spilled_tokens=0, host_hits=0, host_tokens=0,
-                          host_drops=0)
+                          host_drops=0, xmoves=0, xmoved_pages=0, xmoved_tokens=0)
         # host tier (plan 2)
         self.host_bytes, self.page_bytes, self.snap_bytes = int(host_bytes), int(page_bytes), int(snap_bytes)
         self.host_min = int(host_min)
@@ -233,6 +249,8 @@ class PrefixCache:
         self.host_used = [0] * dp
         self.next_hid = 1
         self.pending: list[list[tuple]] = [[] for _ in range(dp)]  # ops queued by drops (spills, host frees)
+        self.xmove = bool(xmove)
+        self.next_xid = 1
 
     # ------------------------------------------------------------------ arena free list
     def free_tokens(self) -> list[int]:
@@ -538,10 +556,11 @@ class PrefixCache:
             self.stats["waits"] += 1  # its group lacks a slot or room now: wait for it (sticky, as a deep device hit)
             return Decision("wait", hh[0][1])
         wait_g = None
+        wait_hit = None
         for r, g, e in hits:
             if not ok(g):
                 if r >= self.sticky and wait_g is None:
-                    wait_g = g
+                    wait_g, wait_hit = g, (r, e)
                 continue
             d = self._place_hit(rid, prompt, salt, need, r, e)
             if d is not None:
@@ -551,7 +570,11 @@ class PrefixCache:
                 self.stats["cached_tokens"] += r
                 return d
             if r >= self.sticky and wait_g is None:
-                wait_g = g  # its group lacks room now (live extents): wait for it
+                wait_g, wait_hit = g, (r, e)  # its group lacks room now (live extents): wait for it
+        if wait_g is not None and self.xmove:
+            d = self._xmove(rid, prompt, salt, need, wait_hit[0], wait_hit[1], ok)
+            if d is not None:
+                return d
         if wait_g is not None:
             self.stats["waits"] += 1
             return Decision("wait", wait_g)
@@ -599,6 +622,46 @@ class PrefixCache:
         if base is None:
             return None
         return self._copy(rid, prompt, salt, need, r, e, drop, move=e.owner is None)
+
+    def _xmove(self, rid, prompt, salt, need: int, r: int, e: Entry, ok) -> Decision | None:
+        """Issue 19 option B: migrate e's prefix [0, r) and its snapshot at r into a fresh extent of another group with
+        a free slot and room (fewest live requests first); None when no group can take it now."""
+        src_g = e.group
+        order = sorted((h for h in range(self.dp) if h != src_g),
+                       key=lambda h: (sum(1 for o in self.entries[h].values() if o.owner is not None), h))
+        for h in order:
+            if not ok(h):
+                continue
+            base, drop = self._fit_evicting(h, need)
+            if base is None:
+                continue
+            for o in drop:
+                self._evict(o)
+            base = self._fit(h, need)
+            self._take(h, base, base + need)
+            n = -(-r // PAGE)
+            xid = self.next_xid
+            self.next_xid += 1
+            src = [e.base // PAGE + i for i in range(n)]
+            dst = [base // PAGE + i for i in range(n)]
+            cpg = self.host_pages
+            for c, i in enumerate(range(0, n, cpg)):
+                self.pending[src_g].append(("xexport", xid, c, tuple(src[i:i + cpg])))
+            self.pending[src_g].append(("xexport_snap", xid, e.snaps[r]))
+            if e.owner is None:  # moved: the prefix now lives in h
+                self._evict(e, spill=False)
+                self.stats["evictions"] -= 1  # (a move is not an eviction)
+                self.stats["evicted_tokens"] -= e.alloc
+            else:  # forked off a live sibling: kept
+                e.used = self.tick
+            ne = self._new_entry(h, base, need, prompt, salt, rid)
+            ops = [("ximport", xid, c, tuple(dst[i:i + cpg])) for c, i in enumerate(range(0, n, cpg))]
+            ops.append(("ximport_snap", xid, None))
+            for k, v in (("hits", 1), ("xmoves", 1), ("xmoved_pages", n), ("xmoved_tokens", r),
+                         ("prompt_tokens", len(prompt)), ("cached_tokens", r)):
+                self.stats[k] += v
+            return Decision("xmove", h, ne, r, ops, e)
+        return None
 
     def _inplace(self, rid, prompt, salt, need: int, r: int, e: Entry, drop) -> Decision:
         g = e.group

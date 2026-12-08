@@ -3,8 +3,11 @@ trace that reproduces j17 / j37's packing gap in the 16-chip replay."""
 
 from __future__ import annotations
 
+import random
 from types import SimpleNamespace
 
+from merlin.serving.glm5_flash.service import settings as S
+from merlin.serving.glm5_flash.service.prefix_cache import PAGE, STICKY, PrefixCache
 from merlin.serving.glm5_flash.sim import replay as R
 from merlin.serving.glm5_flash.sim import sim_runner as SR
 
@@ -91,3 +94,76 @@ def test_recorder_does_not_change_the_replay():
     finally:
         SR._StickyWaitRecorder.__init__ = orig
     assert s1.to_dict() == s2.to_dict()
+
+
+# ------------------------------------------------------------------------------- option B: xmove (sim-only, opt-in)
+def _text(seed, n):
+    rnd = random.Random(seed)
+    return [1000 + rnd.randrange(140000) for _ in range(n)]
+
+
+def _cached_session(c, rid, p, snap_at, need):
+    d = c.admit(rid, p, None, len(p) - 2, need, lambda g: True)
+    assert d.kind == "miss" and c.snapshot(d.entry, snap_at) is not None
+    c.release(d.entry)
+    return d.group
+
+
+def test_xmove_migrates_a_sticky_hit_instead_of_waiting():
+    p = _text(1, 20000)
+    q = p + _text(2, 3000)  # the session's next turn: a hit at 18432 >= STICKY on group 0
+    full = lambda g: g != 0  # noqa: E731  (group 0 has no free request slot)
+    for xmove in (False, True):
+        c = PrefixCache(3, 64 * PAGE, 4, xmove=xmove)
+        assert _cached_session(c, 1, p, 18432, 12 * PAGE) == 0
+        d = c.admit(2, q, None, len(q) - 2, 14 * PAGE, full)
+        if not xmove:
+            assert d.kind == "wait" and d.group == 0 and c.stats["xmoves"] == 0
+            continue
+        assert d.kind == "xmove" and d.group == 1 and d.r == 18432 >= STICKY
+        exp = c.take_ops()
+        n = 18432 // PAGE  # 9 logical pages, 2 per shm chunk
+        assert [o[0] for o in exp[0]] == ["xexport"] * 5 + ["xexport_snap"] and exp[1] == exp[2] == []
+        assert [o[0] for o in d.ops] == ["ximport"] * 5 + ["ximport_snap"]
+        xid = d.ops[0][1]
+        assert {o[1] for o in exp[0]} == {o[1] for o in d.ops} == {xid}
+        assert sum(len(o[3]) for o in d.ops[:-1]) == sum(len(o[3]) for o in exp[0][:-1]) == n
+        assert not c.entries[0] and c.stats["evictions"] == 0  # moved, not evicted
+        assert c.stats["xmoves"] == 1 and c.stats["xmoved_pages"] == n and c.stats["cached_tokens"] == 18432
+        c.check()
+        assert c.snapshot(d.entry, 22528) is not None  # the next turn now hits in group 1
+        c.release(d.entry)
+        r = q + _text(3, 1000)
+        assert c.lookup(r, None, len(r) - 2)[0][:2] == (22528, 1)
+
+
+def test_xmove_waits_when_no_other_group_can_take_it():
+    p = _text(4, 20000)
+    q = p + _text(5, 3000)
+    c = PrefixCache(2, 64 * PAGE, 4, xmove=True)
+    _cached_session(c, 1, p, 18432, 12 * PAGE)
+    assert c.admit(2, q, None, len(q) - 2, 14 * PAGE, lambda g: False).kind == "wait"  # no slot anywhere
+    assert c.admit(2, q, None, len(q) - 2, 70 * PAGE, lambda g: g == 1).kind == "wait"  # no room in group 1
+    shallow = p[:5000]
+    c2 = PrefixCache(2, 64 * PAGE, 4, xmove=True)
+    _cached_session(c2, 1, shallow, 4096, 4 * PAGE)  # a hit below STICKY is never sticky: a miss elsewhere
+    d = c2.admit(2, shallow + _text(6, 500), None, 5498, 4 * PAGE, lambda g: g == 1)
+    assert d.kind == "miss" and d.group == 1 and c2.stats["xmoves"] == 0
+    assert c.take_ops() == [[], []] and c.stats["xmoves"] == 0
+
+
+def test_xmove_is_never_on_outside_the_sim():
+    """Engine.run_ops has no xexport / ximport: the service's prefix config never turns xmove on."""
+    for name in ("AGENTX_UC_C32", "AGENTX_C22"):
+        prof = S.PROFILES[name]
+        cfg = S.prefix_config(SimpleNamespace(kda_snaps=S.kda_snaps(prof)), prof)
+        assert cfg is not None and "xmove" not in cfg
+
+
+def test_xmove_cost_is_priced_per_page_and_snapshot():
+    from merlin.serving.glm5_flash.sim.cost_model import Glm5CostConfig, Glm5CostModel
+    from merlin.sim.schema import StepSummary
+
+    m = Glm5CostModel(Glm5CostConfig.agentx_uc_c32())
+    step = StepSummary(step_kind="prefill", groups_total=4, groups_busy=1, extra={"xmove_pages": 9, "xmove_snaps": 1})
+    assert m._kv_ops_ms(step) == 9 * 2.0 + 10.0
