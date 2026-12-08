@@ -37,6 +37,8 @@ def _kern(name: str):
             from .moe_router_nki import ergo_router_rows as f
         elif name == "ep_tables":
             from .moe_tables_nki import ep_tables_kernel as f
+        elif name == "mxfp4_probe":  # standalone probe (issue #46), used by `sim.kernel_bench` only
+            from .moe_mxfp4_probe_nki import expert_ffn_mxfp4 as f
         elif name == "prefill_tables":
             from .moe_prefill_tables_nki import prefill_tables_kernel as f
         else:

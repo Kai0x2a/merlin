@@ -61,3 +61,12 @@ def test_kernel_matches_reference_sim():
         ref = L.reference(x[w], *experts[int(item_e[w, 0])])
         rel = np.linalg.norm(y[w] - ref) / np.linalg.norm(ref)
         assert np.isfinite(y[w]).all() and rel < 2e-3, (w, rel)
+
+
+def test_kernel_bench_op_sim():
+    pytest.importorskip("nki")
+    pytest.importorskip("ml_dtypes")
+    from merlin.serving.ergo.sim.kernel_bench import run_kernel_bench
+
+    row = run_kernel_bench("moe_mxfp4_probe", backend="sim", tiny=True)
+    assert row.parity_rel_l2 < 2e-3 and row.parity_max_abs > 0

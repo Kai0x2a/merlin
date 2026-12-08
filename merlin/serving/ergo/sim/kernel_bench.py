@@ -532,11 +532,87 @@ def _bench_cp_decode(backend: str, skew: str, tiny: bool, iters: int, seed: int)
     )
 
 
+def _bench_moe_mxfp4_probe(backend: str, skew: str, tiny: bool, iters: int, seed: int) -> KernelRow:
+    """Native-MXFP4 expert probe (issue #46, `docs/MXFP4_EXPERTS_TRN2.md`): W items of Tb rows through one expert each,
+    against the exact MXFP4 fp32 oracle. `skew` is unused (items are expert-uniform). The `device` backend reports the
+    wall-clock median per call divided by items (includes host dispatch; use `neuron-bench` slopes for kernel time)."""
+    import numpy as np
+    import torch
+
+    from merlin.serving.ergo.neuron.ops import moe_mxfp4_layout as L
+
+    H, I, Tb, W, E_L = (4096, 4096, 4, 2, 2) if tiny else (8192, 4096, 32, 4, 2)
+    rng = np.random.default_rng(seed)
+    experts = [
+        (rng.integers(0, 256, (I, H // 2), dtype=np.uint8), rng.integers(112, 124, (I, H // 32), dtype=np.uint8),
+         rng.integers(0, 256, (H, I // 2), dtype=np.uint8), rng.integers(112, 124, (H, I // 32), dtype=np.uint8))
+        for _ in range(E_L)
+    ]
+    import ml_dtypes
+
+    x = (rng.standard_normal((W, Tb, H)) * 0.3).astype(ml_dtypes.bfloat16)
+    item_e = np.array([[w % E_L] for w in range(W)] + [[0]], np.int32)
+    n_items = np.array([[W]], np.int32)
+    ref = np.stack([L.reference(x[w], *experts[int(item_e[w, 0])]) for w in range(W)])
+    packed = [L.pack_expert(*e) for e in experts]
+    args = {k: np.stack([p[k] for p in packed]) for k in packed[0]}
+    xk = np.stack([L.x_perm(x[w]) for w in range(W)]).reshape(W, Tb * H)
+
+    device_ms = 0.0
+    got = None
+    if backend == "sim":
+        import nki
+
+        from merlin.serving.ergo.neuron.ops.moe_mxfp4_probe_nki import expert_ffn_mxfp4
+
+        got = np.asarray(nki.simulate(nki.jit(expert_ffn_mxfp4))[2](xk, args["upq"], args["ups"], args["dnq"],
+                                                                       args["dns"], item_e, n_items))
+    elif backend == "device":
+        import libtorch_neuronx_lite  # noqa: F401
+
+        from merlin.serving.ergo.neuron.ops import moe_device as MD
+
+        dev = torch.device("neuron:0")
+        fn = MD._kern("mxfp4_probe")[2]
+        args_d = (torch.from_numpy(xk.astype(np.float32)).to(torch.bfloat16).to(dev),
+                  *(torch.from_numpy(args[k]).to(dev) for k in ("upq", "ups", "dnq", "dns")),
+                  torch.from_numpy(item_e).to(dev), torch.from_numpy(n_items).to(dev))
+        got = fn(*args_d).cpu().float().numpy()
+        times: list[float] = []
+        for _ in range(max(1, iters)):
+            t0 = time.perf_counter()
+            fn(*args_d).reshape(-1)[:1].cpu()
+            times.append((time.perf_counter() - t0) * 1e3)
+        device_ms = round(statistics.median(times) / W, 4)
+    elif backend == "birsim":
+        raise ValueError("moe_mxfp4_probe supports ref, sim and device backends")
+    elif backend != "ref":
+        raise ValueError(f"Unknown backend {backend!r}")
+
+    max_abs = rel_l2 = 0.0
+    if got is not None:
+        got = got.reshape(2, W, Tb, H).sum(0)  # the two LNC2 programs' partial sums
+        max_abs = float(np.abs(got - ref).max())
+        rel_l2 = float(np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-12))
+    return KernelRow(
+        kind="moe_partial",
+        args={"num_tokens": Tb, "hidden_size": H, "intermediate_size": I, "local_experts": E_L, "items": W,
+              "dtype": "bf16", "weight_dtype": "mxfp4_e2m1_e8m0"},
+        device_ms=device_ms,
+        backend=backend,
+        provenance=f"kernel_bench:moe_mxfp4_probe:{backend}",
+        skew=skew,
+        parity_max_abs=round(max_abs, 6),
+        parity_rel_l2=round(rel_l2, 6),
+    )
+
+
 OPS = {
     "moe_prefill": _bench_moe_prefill,
     "moe_decode": _bench_moe_decode,
     "moe_router": _bench_moe_router,
     "cp_decode": _bench_cp_decode,
+    "moe_mxfp4_probe": _bench_moe_mxfp4_probe,
 }
 
 

@@ -19,20 +19,25 @@ Each int32 word carries 2 lanes x 4 outputs; extraction is 3 direct `shift+and` 
 fourth output (four disjoint translates of the bit mask are impossible), all on VectorE, then one bf16 x bf16
 multiply per block of 4 tiles.
 
-## Results (trn2.3xlarge, LNC2, 1 chip; per expert, both programs, slope over repeated items, `neuron-bench`)
+## Results (trn2.3xlarge, LNC2, 1 chip; per expert, both programs; `neuron-bench --fixed-nc-count`, slope of 1 vs 8 items / 7)
 
-| R (rows/item) | 1 | 4 | 8 | 128 |
-|---|---|---|---|---|
-| MXFP4 compact (this probe) | 392 µs | 395 µs | 396 µs | 416 µs |
-| FP8 control `expert_ffn_tkg` (W-moving) | 194 | 200 | 200 | 222 |
-| FP8 production `moe_ep_decode` (T=32) | ~130 | | | |
+| R (rows/item) | cores | 1 | 4 | 8 | 128 |
+|---|---|---|---|---|---|
+| MXFP4 compact (this probe) | 1 | 392 µs | 394 | 395 | 414 |
+| MXFP4 compact | 4 | 392 | 394 | 396 | 415 |
+| FP8 control `expert_ffn_tkg` (W-moving) | 1 | 193 | 199 | 200 | 222 |
+| FP8 control | 4 | 193 | 199 | 200 | 223 |
+| FP8 production `moe_ep_decode` (T=32, 1 core) | | | ~130 | | |
+
+1 core and 4 concurrent cores agree within 1 µs, so there is no HBM contention at 4 cores. The FP8 control is the
+older W-moving kernel run back to back with the probe on the same chip; it is not the production kernel.
 
 Breakdown at R=4: the kernel is VectorE-bound (88% active). Ablations: no weight DMA 366 µs, no extraction 211 µs,
 no scale multiply 327 µs. Per block: 6 x 0.68 µs shift+and, 2 ORs, 4.4 µs multiply per 4 tiles. A 25%-storage layout
 (3 outputs per word, "ext3", timing only, not exact) is 265 µs. DMA alone and TensorE alone are each well under
 200 µs, and there is no HBM contention when 4 cores stream at once.
 
-Numerics (simulator, H=4096): rel_l2 5e-5 to 1e-4 against the exact MXFP4 reference (the residual is the bf16
+Numerics (simulator, H=4096, `kernel_bench --op moe_mxfp4_probe --backend sim --tiny`): max_abs 5.9e-3 and rel_l2 5.3e-5 (range 5e-5 to 1e-4 across seeds) against the exact MXFP4 reference (the residual is the bf16
 rounding of the hidden activation, as in the FP8 path).
 
 ## Recommendation
@@ -44,6 +49,7 @@ element-wise throughput (bf16 multiply 0.52 ns/element), not DMA or TensorE; the
 unpack in fewer than ~3 element-wise passes per weight to reach the 250 µs line. The prefill R=128 number (416 µs)
 is about the cost model's 0.42 ms per FP8 item, but was not compared against the production prefill kernel.
 
-Not included: a `kernel_bench` device backend for this op (the host used for the measurements has no
-`libtorch_neuronx_lite`/`wrap_nki`); the numbers above came from `neuron-bench` on compiled NEFFs and are not
-reproducible from the repo alone. A 16-chip simulator run was projected through the cost-only knobs above.
+`kernel_bench --op moe_mxfp4_probe` supports `ref`, `sim` and `device`. The `device` backend (via
+`moe_device._kern("mxfp4_probe")`) was written but not run: the measurement host has no
+`libtorch_neuronx_lite`/`wrap_nki`. The table above came from `neuron-bench` on compiled NEFFs, so it is not
+reproducible from the repo alone until the device backend is exercised. A 16-chip simulator run was projected through the cost-only knobs above.
