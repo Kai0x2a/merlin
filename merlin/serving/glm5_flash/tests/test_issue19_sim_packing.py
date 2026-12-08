@@ -66,6 +66,17 @@ def test_sticky_recorder_times_waits_on_the_virtual_clock():
     cache.admit(6, [], 0, 0, 1, ok)  # a non-sticky wait (no room anywhere) is not a sticky wait
     cache.admit(6, [], 0, 0, 1, ok)
     assert rec.waited_reqs == 1 and not rec.open
+    # a sticky wait that turns into a no-room wait stops counting as "another group free" from then on
+    cache.script = [SimpleNamespace(kind="wait", group=1), SimpleNamespace(kind="wait", group=None),
+                    SimpleNamespace(kind="inplace", group=1)]
+    free[0] = True
+    clock.now_s = 20.0
+    cache.admit(7, [], 0, 0, 1, ok)  # t 20: sticky, group 0 free
+    clock.now_s = 21.0
+    cache.admit(7, [], 0, 0, 1, ok)  # t 21: no room anywhere
+    clock.now_s = 25.0
+    cache.admit(7, [], 0, 0, 1, ok)  # t 25: admitted
+    assert rec.waited_reqs == 2 and rec.wait_s == 5.0 + 5.0 and rec.free_s == 2.0 + 1.0
 
 
 def test_packing_stats_match_the_scheduler_counters():

@@ -153,8 +153,8 @@ def summarize_plan(
             "pipelined": pipelined,
             "host_snap_ops": snap_ops,
             "d2d_copy_pages": d2d_copy_pages,
-                "xmove_pages": xmove_pages,
-                "xmove_snaps": xmove_snaps,
+            "xmove_pages": xmove_pages,
+            "xmove_snaps": xmove_snaps,
         },
     )
 
@@ -224,7 +224,9 @@ class _StickyWaitRecorder:
                 self.open[rid] = [now, now, free, 0.0]
             else:
                 rec[1], rec[2] = now, free
-        elif rec is not None and d.kind != "wait":  # admitted after waiting
+        elif rec is not None and d.kind == "wait":  # now no room anywhere: not a sticky wait with another group free
+            rec[1], rec[2] = now, False
+        elif rec is not None:  # admitted after waiting
             del self.open[rid]
             self.waited_reqs += 1
             self.wait_s += now - rec[0]
