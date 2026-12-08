@@ -961,5 +961,53 @@ head's logits can start.
   head h interleaving the next superblock's DMA, transposes and bias; an odd trip count's extra superblock dropped by a
   zero bias scale, the counters clamped for the prefetch past the end): 185 us per superblock, the same as the head
   pipeline alone (the loop is already PE-bound), for much more code; not kept. A fused compare is irrelevant here.
-- Not done: the 4-key pool-union gather of the issue (plan item 1: it changes the keys the kernel reads, needs the
-  union compaction / gather and per-row masks in `dsa.arena_forward`, and its gain depends on real selection overlap).
+- The 4-key pool-union gather of the issue (plan item 1) is the next section (opt-in).
+
+
+## Long-context prefill attention: opt-in pool-union gather (issue #16, `GLM_DSA_PREFILL_UNION=1`)
+
+The scan above reads every superblock up to the chunk's last row for every 128-row block, although each row keeps only
+512 pools (2048 keys). With `GLM_DSA_PREFILL_UNION=1` (read at import; default off keeps the scan, unchanged; buckets of
+at least `GLM_DSA_PREFILL_UNION_MIN_C` tokens, default 131072) `dsa.arena_prefill_attn` attends, per block, to the UNION
+of its rows' selected pools:
+
+- `dsa.arena_union_prep` (torch, static shapes, no host sync): per block the union U of the rows' selected pools plus the
+  pool each row's open tail lies in, compacted ascending into 512-pool tiles (`cumsum` + `scatter`, no sort); `ids_t`
+  (the union's arena pool rows), `mc` (each row's selected pools as `pack_pools` bits in the union's slot order, the same
+  bytes as the scan's packed `sel`), `aux` (the open pool's slot replaces `nvis`: the kernel's open-tail logic is reused),
+  `trips` (every block runs the largest block's tile count: the uniform-trips rule above). The tile buffer holds
+  `C / ARENA_PAGE` tiles, so the union can never overflow.
+- `dsa_prefill_long_nki.dsa_prefill_attn_union`: the same body as the scan (per-row mask from the packed bits, online
+  softmax, head pipeline), but a tile's keys are gathered: one HWDGE read of the tile's 512 slot ids, then four SWDGE
+  vector-offset gathers of 128 pool rows (4 KiB = 4 tokens x 512) into `[slot % 128, group, (token, r)]`. The softmax
+  sees the same keys grouped differently: deterministic and within the scan's tolerance of the fp32 reference, not
+  bitwise the scan's.
+
+Device (trn2.3xlarge, one LNC2 core, T 2048, Hl 8, `neuron-bench`, kernel alone, constant-filled inputs): a union tile
+takes 1.60 ms (8 tiles 13.0 ms, 16 tiles 25.6 ms, 32 tiles 51.0 ms: linear), a scan superblock 1.51 ms (32: 48.4 ms,
+64: 96.4 ms, 128: 192.6 ms): the gather costs ~5%, so the union wins when a block's union fills under ~95% of the
+superblocks the scan reads. Correctness on device: rel 2e-3 against the fp32 reference (also with `row_tp` 2),
+deterministic.
+
+Real selection (GLM-5.3-Flash weights, CPU reference through layers 0-3, 131,072 tokens of public-domain novels, the
+model's own top-512-pools rule at its first sparse layer, layer 3; T 2048 chunks, tiles per chunk = the largest block's):
+
+| context position | scan superblocks | union tiles | union / visible pools | kernel speedup |
+|---|---|---|---|---|
+| 0-16k | 4.5 | 3.8 | 0.76 | 1.13x |
+| 16-32k | 12.5 | 7.2 | 0.51 | 1.63x |
+| 32-64k | 24.5 | 8.4 | 0.29 | 2.76x |
+| 64-96k | 40.5 | 9.6 | 0.19 | 4.0x |
+| 96-128k | 56.5 | 11.3 | 0.16 | 4.7x |
+
+Summed over a 131k prefill the layer's attention is 3.5x faster by this model (890 ms against 3141 ms per layer at the
+device per-tile times above). Short contexts gain little, hence the 131072 default threshold (the data suggests ~32k
+would already pay).
+
+Not measured / limits: one sparse layer (3) and one text type (the deeper layers need the MoE layers); the torch prep's
+on-device cost (no torch_xla here: a per-block `[128, P]` gather and a `cumsum`, instead of a `[T, P]` tensor); an end to
+end run through `arena_forward`; the NEFF at the 262k bucket (built and run at 8 / 16 / 32 tiles). The CP-segmented path
+(`dsa_prefill_attn_arena_lse`) is untouched.
+
+Dead ends: per-block trip counts (union sizes differ per block) hang the device (j21), so trips stay uniform; the next
+tile's gather is not prefetched behind the current tile's compute (exposed, the ~5%).

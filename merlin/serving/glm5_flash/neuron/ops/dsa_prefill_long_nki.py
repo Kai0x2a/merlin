@@ -80,6 +80,14 @@ def dsa_prefill_attn_arena(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp=1):
     return _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse=False)
 
 
+def dsa_prefill_attn_union(q_lat, lat_sb, sel, aux, trips, ids_t, n_sb, row_tp=1):
+    """The pool-union form (issue #16): n_sb is the number of 512-pool tiles per 128-row block (UT), `trips[b]` the
+    tiles to run, `sel` the packed mask of each row's selected pools in the block union's slot order ([T * UT, 64]),
+    `ids_t` [nblk * UT, 512] int32 the union's arena pool rows (tile (g, t): element p * 4 + grp = slot grp * 128 + p),
+    aux (open pool's slot, cnt, ., .) per row: see `dsa.arena_union_prep`."""
+    return _prefill(q_lat, lat_sb, sel, aux, trips, None, n_sb, row_tp, lse=False, ids_t=ids_t)
+
+
 def dsa_prefill_attn_arena_lse(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp=1):
     """AgentX stage 3a (impl rev s3a.1, the segmented CP prefill: one context segment per call): the same attention
     over the superblocks given, plus each (row, head)'s softmax statistics -> (o_lat [T, Hl, 512] bf16 normalised over
@@ -88,7 +96,7 @@ def dsa_prefill_attn_arena_lse(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp
     return _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse=True)
 
 
-def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
+def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None):
     T, Hl, Rq = q_lat.shape
     NSBA, W = lat_sb.shape
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
@@ -97,14 +105,19 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
                                           f"{tuple(q_lat.shape)}, {tuple(lat_sb.shape)}")
     W_SEL = sel.shape[1]
     packed = W_SEL == SB_POOLS // 8
+    union = ids_t is not None
     kernel_assert(T % PMAX == 0 and sel.shape[0] == T * n_sb and W_SEL in (SB_POOLS, SB_POOLS // 8)
                   and tuple(aux.shape) == (T, 4),
                   f"dsa_prefill_attn_arena: T % {PMAX} == 0, sel [T * n_sb, {SB_POOLS} or {SB_POOLS // 8}], aux "
                   f"[T, 4]: T={T}, sel {tuple(sel.shape)}, aux {tuple(aux.shape)}, n_sb={n_sb}")
     nblk = T // PMAX
     kernel_assert(row_tp >= 1 and nblk % row_tp == 0, f"row_tp {row_tp} must divide the {nblk} row blocks")
-    kernel_assert(tuple(trips.shape) == (nblk, 1) and tuple(sb0.shape) == (1, 1),
-                  f"trips [{nblk}, 1], sb0 [1, 1]: {tuple(trips.shape)}, {tuple(sb0.shape)}")
+    kernel_assert(tuple(trips.shape) == (nblk, 1) and (union or tuple(sb0.shape) == (1, 1)),
+                  f"trips [{nblk}, 1], sb0 [1, 1]: {tuple(trips.shape)}")
+    if union:
+        kernel_assert(tuple(ids_t.shape) == (nblk * n_sb, SB_POOLS) and not lse,
+                      f"ids_t [{nblk * n_sb}, {SB_POOLS}]: {tuple(ids_t.shape)}")
+        lat_rows = lat_sb.reshape((NSBA * SB_POOLS, 4 * R))  # the arena as pool rows (4 KiB: 4 tokens)
     f32, bf16, i32 = nl.float32, q_lat.dtype, nl.int32
     vec, act = nisa.engine.vector, nisa.engine.scalar
     hw = nisa.dge_mode.hwdge
@@ -122,8 +135,9 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
     nisa.iota(dst=ii, pattern=[[1, 4]], offset=0, channel_multiplier=0)
     i4 = nl.ndarray((PMAX, 4), dtype=f32, buffer=nl.sbuf)  # token-in-pool index
     nisa.tensor_copy(dst=i4, src=ii, engine=vec)
-    sb0_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=sb0_sb, src=sb0)
+    if not union:
+        sb0_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=sb0_sb, src=sb0)
 
     mine = split_blocks_even(nblk, nprog)
     for prog in range(nprog):
@@ -158,15 +172,24 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
             nisa.memset(dst=l_run, value=0.0)
             nvr = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)  # nvis - 512 * iteration: the open pool, relative
             nisa.tensor_copy(dst=nvr, src=a_sb[:, 0:1], engine=vec)
-            sbc = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)  # the arena superblock of the iteration
-            nisa.tensor_copy(dst=sbc, src=sb0_sb)
+            sbc = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)  # arena superblock (union: the tile row of ids_t)
+            if union:
+                nisa.memset(dst=sbc, value=gblk * n_sb)
+            else:
+                nisa.tensor_copy(dst=sbc, src=sb0_sb)
             sc = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)  # the mask row offset of the iteration
             nisa.memset(dst=sc, value=0)
             tr_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
             nisa.dma_copy(dst=tr_sb, src=trips.ap(pattern=[[1, 1], [1, 1]], offset=blk))
             n_reg = nisa.register_alloc()
             nisa.register_load(dst=n_reg, src=tr_sb)
-            l_sb = nl.ndarray((PMAX, NSUB, R), dtype=bf16, buffer=nl.sbuf)  # keys [key % 128, key // 128, r]
+            if union:  # gathered pool rows [slot % 128, slot // 128, (token, r)]: subtile j = 4 token + group
+                l_sb = nl.ndarray((PMAX, 4, 4 * R), dtype=bf16, buffer=nl.sbuf)
+                idx_sb = nl.ndarray((PMAX, 4), dtype=i32, buffer=nl.sbuf)
+                vi = [nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf) for _ in range(4)]
+            else:
+                l_sb = nl.ndarray((PMAX, NSUB, R), dtype=bf16, buffer=nl.sbuf)  # keys [key % 128, key // 128, r]
+                idx_sb = vi = None
             lT_sb = nl.ndarray((PMAX, NCH, SB), dtype=bf16, buffer=nl.sbuf)  # keys^T [r % 128, r // 128, key]
             s_rd = nl.ndarray((PMAX, W_SEL), dtype=sel.dtype, buffer=nl.sbuf)  # the superblock's mask rows as read
             if packed:  # unpacked here: s_sb[p, 8 m + j] = (value m >> j) & 1
@@ -178,7 +201,7 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
                 s_sb = s_rd
             opc = nl.ndarray((PMAX, SB_POOLS), dtype=f32, buffer=nl.sbuf)
             code = nl.ndarray((PMAX, SB_POOLS), dtype=f32, buffer=nl.sbuf)
-            keep = nl.ndarray((PMAX, SB_POOLS, 4), dtype=bf16, buffer=nl.sbuf)
+            keep = nl.ndarray((PMAX, 4, SB_POOLS) if union else (PMAX, SB_POOLS, 4), dtype=bf16, buffer=nl.sbuf)
             b_sb = nl.ndarray((PMAX, SB), dtype=bf16, buffer=nl.sbuf)  # 0 kept / -1e30 dropped
             S_ = [[nl.ndarray((PMAX, KT), dtype=f32, buffer=nl.sbuf) for _ in range(SB_TILES)]
                   for _ in range(HEAD_BUFS)]
@@ -193,11 +216,20 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
                      opc=opc, code=code, keep=keep, b_sb=b_sb, S_=S_,
                      mx_=mx_, negm_=negm_, P_sb_=P_sb_, rs_=rs_, corr_=corr_, PT_=PT_,
                      acc=acc, m_run=m_run, l_run=l_run,
-                     nvr=nvr, sbc=sbc, sc=sc, qT=qT):
+                     nvr=nvr, sbc=sbc, sc=sc, qT=qT, idx_sb=idx_sb, vi=vi):
                 # ---- the superblock's keys (arena, counter sbc) and the rows' pool mask (counter sc)
-                nisa.dma_copy(dst=l_sb, src=lat_sb.ap(pattern=[[R, PMAX], [PMAX * R, NSUB], [1, R]], offset=0,
-                                                      scalar_offset=sbc, indirect_dim=0),
-                              dge_mode=hw, engine=nisa.engine.sync)
+                if union:  # the tile's slot ids (one HWDGE row read), then 4 gathers of 128 pool rows (software DGE)
+                    nisa.dma_copy(dst=idx_sb, src=ids_t.ap(pattern=[[4, PMAX], [1, 4]], offset=0, scalar_offset=sbc,
+                                                           indirect_dim=0),
+                                  dge_mode=hw, engine=nisa.engine.sync)
+                    for g in range(4):
+                        nisa.tensor_copy(dst=vi[g], src=idx_sb[:, g:g + 1], engine=vec)
+                        nisa.dma_copy(dst=l_sb[:, g, :], src=lat_rows.ap(pattern=[[4 * R, PMAX], [1, 4 * R]], offset=0,
+                                                                         vector_offset=vi[g], indirect_dim=0))
+                else:
+                    nisa.dma_copy(dst=l_sb, src=lat_sb.ap(pattern=[[R, PMAX], [PMAX * R, NSUB], [1, R]], offset=0,
+                                                          scalar_offset=sbc, indirect_dim=0),
+                                  dge_mode=hw, engine=nisa.engine.sync)
                 nisa.dma_copy(dst=s_rd, src=sel.ap(pattern=[[n_sb * W_SEL, PMAX], [1, W_SEL]],
                                                    offset=m0 * n_sb * W_SEL, scalar_offset=sc, indirect_dim=0),
                               dge_mode=hw, engine=nisa.engine.scalar)
@@ -210,6 +242,9 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
                         nisa.tensor_copy(dst=sv[:, :, j], src=s_bit, engine=vec)
                 nisa.tensor_scalar(dst=sbc, data=sbc, op0=nl.add, operand0=1)
                 nisa.tensor_scalar(dst=sc, data=sc, op0=nl.add, operand0=1)
+                def lkey(j):
+                    return l_sb[:, j % 4, (j // 4) * R:(j // 4 + 1) * R] if union else l_sb[:, j, :]
+
                 # ---- keys^T by bit-exact TensorE transposes: lT[r, key] = l[key, r]
                 for c in range(NCH):
                     for j0 in range(0, NSUB, TR_BANK):
@@ -217,7 +252,7 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
                         for k in range(TR_BANK):
                             j = j0 + k
                             nisa.nc_transpose(dst=pt[:, k * PMAX:(k + 1) * PMAX],
-                                              data=l_sb[:, j, c * PMAX:(c + 1) * PMAX], engine=nisa.engine.tensor)
+                                              data=lkey(j)[:, c * PMAX:(c + 1) * PMAX], engine=nisa.engine.tensor)
                         nisa.tensor_copy(dst=lT_sb[:, c, j0 * PMAX:(j0 + TR_BANK) * PMAX], src=pt,
                                          engine=vec if (c * 2 + j0 // TR_BANK) % 2 == 0 else act)
                 # ---- the token bias of the superblock (dsa_prefill_attn_pooled's construction, pool index relative)
@@ -225,8 +260,12 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
                                    operand1=a_sb[:, 1:2], engine=vec)
                 nisa.scalar_tensor_tensor(dst=code, data=s_sb, op0=nl.multiply, operand0=4.0, op1=nl.add,
                                           operand1=opc)
-                nisa.tensor_tensor(dst=keep, data1=code.expand_dim(2).broadcast(2, 4),
-                                   data2=i4.expand_dim(1).broadcast(1, SB_POOLS), op=nl.greater, engine=vec)
+                if union:  # columns (token, slot)
+                    nisa.tensor_tensor(dst=keep, data1=code.expand_dim(1).broadcast(1, 4),
+                                       data2=i4.expand_dim(2).broadcast(2, SB_POOLS), op=nl.greater, engine=vec)
+                else:
+                    nisa.tensor_tensor(dst=keep, data1=code.expand_dim(2).broadcast(2, 4),
+                                       data2=i4.expand_dim(1).broadcast(1, SB_POOLS), op=nl.greater, engine=vec)
                 nisa.activation(dst=b_sb, op=nl.copy, data=keep.reshape((PMAX, SB)), bias=-1.0e30, scale=1.0e30)
                 nisa.tensor_scalar(dst=nvr, data=nvr, op0=nl.subtract, operand0=float(SB_POOLS), engine=vec)
                 def logits_mm(h):
@@ -278,7 +317,7 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
                     # ---- PV: [row, r] += P^T . lat; acc = acc * corr + PV
                     o_ps = nl.ndarray((PMAX, R), dtype=f32, buffer=nl.psum)
                     for j in range(NSUB):
-                        nisa.nc_matmul(dst=o_ps, stationary=PT[:, j, :], moving=l_sb[:, j, :], accumulate=j > 0)
+                        nisa.nc_matmul(dst=o_ps, stationary=PT[:, j, :], moving=lkey(j), accumulate=j > 0)
                     nisa.scalar_tensor_tensor(dst=acc[:, h, :], data=acc[:, h, :], op0=nl.multiply, operand0=corr,
                                               op1=nl.add, operand1=o_ps)
 
