@@ -30,9 +30,12 @@ from .stripes import tokens_upto
 
 PAGE = 128
 M_EMPTY = -1.0e4  # running-max floor of a partial without keys (decode_gather's M_INIT)
-FLAT_PAGES = 256
+FLAT_PAGES = int(os.environ.get("ERGO_CP_FLAT_PAGES", "256") or 256)
 BLOCK_SP_C = 0
 FLAT_DQ = False
+# cp_prefill_flat=2: per-chunk all-groups SP regions activate at >= 192 local pages/rank
+# (j787: 19k-84k contexts <= ~164 pages regressed, 101k+ >= ~197 pages saved 170-340 ms/SP step).
+SPCB_MIN_PAGES = 192
 KV8_STORE = "f8"
 SPL_MERGE = True
 SHARED_S = int(os.environ.get("ERGO_CP_SHARED_S", "0") or 0)
@@ -135,6 +138,14 @@ def _part_shape(seqs: list, part: str, smap, Bt: int, device: bool, fixed_pages:
     Bt; n = the bucket of the most pages of any rank; dyn iff decode_gather_dyn's cost on the
     slowest rank beats the static kernel's (the same on every rank at (Br, n))."""
     ranks = [(g, u) for g in range(smap.cp) for u in range(smap.sp if part in ("spl", "mrg") else 1)]
+    if BEGIN_FAST and fixed_pages and len(seqs) > 1:  # same (Br, n, dyn) without rank x row loop (j964/8ecfea7)
+        flat = DYN_FLAT and (not device or CP_DYN)
+        Br = Bt if not (spec and not flat) else min(Bt, pow2_at_least(len(seqs), 1))
+        top = max(seqs, key=lambda s: s.end)
+        n = pow2_at_least(max(1, max(_part_count(smap, top.end, g, u, part)[0] for g, u in ranks)),
+                          128 if device else 4)
+        assert n <= fixed_pages, f"a row needs {n} pages > cp_fixed_pages {fixed_pages}"
+        return Br, fixed_pages, device and CP_DYN
     per = [[_part_count(smap, s.end, g, u, part) for s in seqs] for g, u in ranks]
     real = max(sum(1 for _, k in c if k > 0) for c in per)
     # Br in {1, Bt}: a lone row (C1) attends 1 row; any other step attends all Bt (padding rows l = 0). Intermediate
@@ -200,6 +211,7 @@ def _decode_part(rows: list, locs: list, lens: list, Bt: int, gp: int, device: b
 
 
 RP_MEMO = True  # decode_index: one rank_pages walk per (page table, last page) per step
+BEGIN_FAST = True  # j964 / 8ecfea7: fast host decode index build (device-equal, HBM +0, -7 ms at 32-row verify)
 
 
 def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, device: bool,
@@ -270,7 +282,8 @@ def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, d
     return out
 
 
-def prefill_index(per_group: list, Tq: int, smap, g: int, u: int, gp: int, device: bool) -> dict:
+def prefill_index(per_group: list, Tq: int, smap, g: int, u: int, gp: int, device: bool,
+                  batch_sp: int = 0) -> dict:
     """per_group[g'] = the launch's prefill SeqRows of group g', or None; rows (g', i) -> gathered row g' * Tq + i.
     -> wslot [cp*Tq] (write slots) and `chunks`: [(part, g', pages [C] int32, bmax [Tq] fp32)]: this rank's local keys
     of group g''s sequence up to the chunk end in part "rep" / "spl", C pages per chunk (C = min(power of two >= the
@@ -323,7 +336,44 @@ def prefill_index(per_group: list, Tq: int, smap, g: int, u: int, gp: int, devic
                 bm = torch.clamp(nl[gg] - c * C * PAGE, 0, C * PAGE) if nl[gg] is not None else torch.zeros(Tq)
                 chunks.append((name, gg, pg, bm))
     spl = smap.sp > 1 and any(s is not None and (s.end - 1) // PAGE >= smap.j0 for s in per_group)  # same on all ranks
-    return dict(wslot=wslot, chunks=chunks, spl=spl, rep=smap.R > 0)
+    out = dict(wslot=wslot, chunks=chunks, spl=spl, rep=smap.R > 0)
+    if batch_sp == 2 and sum(x is not None for x in per_group) > 1 and len({x.rid for x in per_group if x is not None}) == 1:
+        spcb = _sp_chunks(parts, span, per_group, Tq, gp, only="rep", exact=True, min_pages=SPCB_MIN_PAGES)
+        if spcb:
+            out["spcb"] = [(name, [(pg[c], bm[c]) for c in range(pg.shape[0])]) for name, pg, bm in spcb]
+    return out
+
+
+def _sp_chunks(parts, span, per_group, Tq: int, gp: int, only: str | None = None, exact: bool = False,
+               min_pages: int = 0) -> list:
+    """Build per-chunk all-groups key plans for an SP prefill step (cp_prefill_flat=2).
+
+    Because every DP group processes a contiguous piece of the same sequence, the groups' local page
+    lists are prefixes of the longest list. For `only="rep"` at full chunk size `FLAT_PAGES` and
+    span >= `min_pages`, returns `[(part, pages [NC, C] int32, bmax [NC, ng*Tq] fp32)]`."""
+    ng = len(per_group)
+    out = []
+    for name, (locs, nl) in parts.items():
+        if not any(span[name]) or (only is not None and name != only):
+            continue
+        C = min(pow2_at_least(max(span[name]), 4), FLAT_PAGES)
+        if BLOCK_SP_C:
+            C = BLOCK_SP_C
+        if only is not None and (C != FLAT_PAGES or max(span[name]) < min_pages):
+            continue
+        NC = -(-max(span[name]) // C) if exact else pow2_at_least(-(-max(span[name]) // C), 1)
+        x = max(locs, key=len)
+        pg = torch.full((NC, C), gp - 1, dtype=torch.int32)
+        bm = torch.zeros(NC, ng * Tq)
+        for c in range(NC):
+            part = x[c * C:(c + 1) * C]
+            if part:
+                pg[c, :len(part)] = torch.tensor(part, dtype=torch.int32)
+            for gg in range(ng):
+                if nl[gg] is not None:
+                    bm[c, gg * Tq:(gg + 1) * Tq] = torch.clamp(nl[gg] - c * C * PAGE, 0, C * PAGE)
+        out.append((name, pg, bm))
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ partials
@@ -376,20 +426,21 @@ def _put8(P_, slot, x8):
 
 
 def _runs(per_group: list, B: int, S: int) -> list:
-    """Gathered-row runs of the step (SHARED_S): consecutive rows of one rid at consecutive positions (a verify
-    block's pieces), at most S per run; every other row is a run of one. Rank-independent (rows only). Assumes a block's
-    pieces are adjacent in their group's row order (dspark's batched verify: "a rid's verify pieces are consecutive rows
-    of its own group"); pieces that are not stay separate runs (correct, just not shared)."""
-    out = []
+    """Gathered-row runs of the step (SHARED_S): rows of one rid at consecutive positions (a verify block's pieces),
+    at most S per run, in row order; every other row is a run of one. Rank-independent (rows only). A piece joins its
+    rid's open run when it starts where the run ends — covering both batched verify (adjacent rows of one group) and
+    C1 verify (one piece per DP group, avoiding 4x redundant KV reads at long context, j773)."""
+    out, open_ = [], {}  # open_[rid] = (run index, position after its last piece)
     for gg, seqs in enumerate(per_group):
-        prev = None
         for b, sq in enumerate(seqs):
             r = gg * B + b
-            if prev is not None and sq.rid == prev.rid and sq.start == prev.start + prev.n and len(out[-1]) < S:
-                out[-1].append(r)
+            j, end = open_.get(sq.rid, (None, None))
+            if j is not None and sq.start == end and len(out[j]) < S:
+                out[j].append(r)
             else:
+                j = len(out)
                 out.append([r])
-            prev = sq
+            open_[sq.rid] = (j, sq.start + sq.n)
     return out
 
 
@@ -406,13 +457,18 @@ def _decode_part_shared(runs: list, locs: list, lens: list, Bt: int, gp: int, de
     G = Bt // S if len(runs) <= Bt // S else Bt // S + ng * (S - 1)
     assert len(runs) <= G, (len(runs), G)
     sel, dst, lens_s = [], [], []
-    pages = torch.full((G, n), -1, dtype=torch.int32)
+    fast = BEGIN_FAST and device and DYN_FLAT and DYN_FLAT_SHARED and dyn  # device flat path: skip [G, n] pages tensor
+    pages = None if fast else torch.full((G, n), -1, dtype=torch.int32)
+    glead = []  # each group's lead page list (BEGIN_FAST builds flat work list directly from it)
     for j, run in enumerate(runs + [[]] * (G - len(runs))):
+        glead.append([])
         if run:
             lead = max(run, key=lambda r: (lens[r], r))
             if lens[lead] > 0:
                 assert len(locs[lead]) <= n, (len(locs[lead]), n)
-                pages[j, :len(locs[lead])] = torch.tensor(locs[lead], dtype=torch.int32)
+                glead[j] = locs[lead]
+                if pages is not None:
+                    pages[j, :len(locs[lead])] = torch.tensor(locs[lead], dtype=torch.int32)
         for i in range(S):
             real = i < len(run)
             sel.append(run[i] if real else 0)
@@ -423,7 +479,8 @@ def _decode_part_shared(runs: list, locs: list, lens: list, Bt: int, gp: int, de
                lens=torch.tensor(lens_s))
     if DYN_FLAT and DYN_FLAT_SHARED and (dyn or not device):  # flat work list over SHARED_S verify groups
         from merlin.serving.ergo.neuron.ops.attn_decode_long import flat_index
-        glocs = [[int(x) for x in pages[j].tolist() if x >= 0] for j in range(G)]
+        glocs = ([[int(x) for x in gl] for gl in glead] if fast else
+                 [[int(x) for x in pages[j].tolist() if x >= 0] for j in range(G)])
         out.update(flat_index(glocs, lens_s, Br, n, 1, S=S))
         if device:
             _log_kernel("flat-shared", Br, n, S)
@@ -482,7 +539,7 @@ def _flat_partial(q, Kp, Vp, ix: dict, impl: str, sc=None):
     Br, h, D = q.shape
     R = ix["rowsI"].shape[1]
     Sg = ix["lensI"].shape[1] // R
-    TOK = min(64, 512 // (R * Sg * h))
+    TOK = 1 << (min(64, 512 // (R * Sg * h)).bit_length() - 1)  # power of 2: PAGE % TOK, TOK % 8 (2f6b6a0: S=6 -> 16)
     qR = torch.cat([q, q[:1].expand(Sg, h, D) * 0], 0).transpose(1, 2).contiguous().to(torch.bfloat16)
     K3, V3 = _pv(Kp), _pv(Vp)
     extra = {} if sc is None else dict(Ks=sc[0].view(-1, PAGE), Vs=sc[1].view(-1, PAGE))
@@ -796,6 +853,56 @@ def cp_pre_chunk_body(qa, gi, hs, Kp, Vp, pages, bmax, O, M, L, sc=None, *, impl
     return lse_combine(torch.stack([O, o]), torch.stack([M, m]), torch.stack([L, l]), 0)
 
 
+def _lse_into(O, M, L, o, m, l):
+    """In-place two-term LSE combine into persistent `(O, M, L)`, returning a fresh [1] wait target."""
+    okA, okB = L > 0, l > 0
+    mA = torch.where(okA, M, torch.full_like(M, -1.0e30))
+    mB = torch.where(okB, m, torch.full_like(m, -1.0e30))
+    Mx = torch.maximum(mA, mB)
+    wA = torch.exp(mA - Mx) * okA.float()
+    wB = torch.exp(mB - Mx) * okB.float()
+    On = (torch.where(wA[..., None] > 0, wA[..., None] * O, torch.zeros_like(O))
+          + torch.where(wB[..., None] > 0, wB[..., None] * o.float(), torch.zeros_like(O)))
+    Ln = wA * L + wB * l
+    O.copy_(On)
+    M.copy_(Mx)
+    L.copy_(Ln)
+    return Ln[:1, 0].clone()
+
+
+def cp_pre_chunkb_body(qa, hs, Kp, Vp, pages, bmax, O, M, L, sc=None, *, impl: str, first: bool = False):
+    """Batched SP prefill chunk region (`cp_prefill_flat=2`): all DP groups' queries (`cp * Tq` rows)
+    over one key chunk (`pages [C]`, `bmax [cp * Tq]`), LSE-combined in place into persistent `(O, M, L)`."""
+    cp, Tq = qa.shape[0], qa.shape[1]
+    q = qa.index_select(2, hs).reshape(cp * Tq, hs.shape[0], qa.shape[3])
+    o, m, l = chunk_partial(q, Kp, Vp, pages, bmax, impl, sc)
+    if first:
+        O.zero_()
+        M.fill_(M_EMPTY)
+        L.zero_()
+    return _lse_into(O, M, L, o, m, l)
+
+
+def cp_pre_chunkb0_body(qa, hs, Kp, Vp, pages, bmax, O, M, L, sc=None, *, impl: str):
+    """`cp_pre_chunkb_body` for a part's first chunk (resets persistent `(O, M, L)` in-region)."""
+    return cp_pre_chunkb_body(qa, hs, Kp, Vp, pages, bmax, O, M, L, sc, impl=impl, first=True)
+
+
+_SPCB_BUF: dict = {}
+
+
+def _spcb_buf(n: int, h: int, D: int, dev) -> tuple:
+    """Persistent running `(O [n, h, D], M, L [n, h])` fp32 buffers for `cp_pre_chunkb_body`."""
+    k = (n, h, D, str(dev))
+    if k not in _SPCB_BUF:
+        _SPCB_BUF[k] = (
+            torch.zeros(n, h, D, device=dev),
+            torch.full((n, h), M_EMPTY, device=dev),
+            torch.zeros(n, h, device=dev),
+        )
+    return _SPCB_BUF[k]
+
+
 def cp_pre_out_body(R, S, orows, wo_T, a_out, hsel=None, *, Tq: int, tq: int, D: int, cp: int, mm, ar, a2a,
                     ag=None):
     """Prefill, part 3 (region): the replicated part's partials R = (Os, Ms, Ls) and the split part's S (or None) of
@@ -818,7 +925,8 @@ def cp_prefill(x, rows, orows, w_norm, wqkv, q_norm, k_norm, wo_T, Kp, Vp, a_out
     """One global layer, the launch's prefill chunk of every group (Tq rows each, padded), as 2 + (chunks) regions.
     `run(name, fn, *args, **kw)` launches a region (NeuronOps._timed with the compiled bodies); None = eager calls."""
     run = run or (lambda name, fn, *a, **k: fn(*a, **k))
-    bodies = ix.get("bodies") or dict(qkv=cp_pre_qkv_body, chunk=cp_pre_chunk_body, out=cp_pre_out_body)
+    bodies = ix.get("bodies") or dict(qkv=cp_pre_qkv_body, chunk=cp_pre_chunk_body, out=cp_pre_out_body,
+                                      chunkb=cp_pre_chunkb_body, chunkb0=cp_pre_chunkb0_body)
     spl, hsel = bool(ix.get("spl")), ix.get("hsel")
     qa = run("cp_pre_qkv", bodies["qkv"], x, rows, w_norm, wqkv, q_norm, k_norm, Kp, Vp, ix["wslot"], hsel, Tq=Tq,
              tq=tq, D=D, cp=cp, eps=eps, scale=scale, mm=mm, ag=ag, spl=spl, sc=sc)
@@ -831,8 +939,19 @@ def cp_prefill(x, rows, orows, w_norm, wqkv, q_norm, k_norm, wo_T, Kp, Vp, a_out
     st = {"rep": init(tq) if ix.get("rep") else None, "spl": init(2 * tq) if spl else None}
     hs = {"rep": hsel if spl else ix["hs_own"], "spl": ix.get("hs_all")}
     pack = lambda v: None if v is None else ([x_[0] for x_ in v], [x_[1] for x_ in v], [x_[2] for x_ in v])  # noqa
+    done = {}
+    for name, chs in ix.get("spcb") or []:  # cp_prefill_flat=2: all groups' rows per key chunk
+        h = tq if name == "rep" else 2 * tq
+        buf = _spcb_buf(cp * Tq, h, D, dev)
+        for i, (pg, bm) in enumerate(chs):
+            run("cp_pre_chunkb", bodies["chunkb0" if i == 0 else "chunkb"], qa, hs[name], Kp, Vp, pg, bm, *buf, sc,
+                impl=impl)
+        done[name] = ([buf[0]], [buf[1]], [buf[2]])
     for name, g, pg, bm, gi in ix["chunks"]:
+        if name in done:
+            continue
         st[name][g] = list(run("cp_pre_chunk", bodies["chunk"], qa, gi, hs[name], Kp, Vp, pg, bm, *st[name][g], sc,
                                impl=impl))
-    return run("cp_pre_out", bodies["out"], pack(st["rep"]), pack(st["spl"]), orows, wo_T, a_out, hsel, Tq=Tq,
+    R_, S_ = (done.get(n_) or pack(st[n_]) for n_ in ("rep", "spl"))
+    return run("cp_pre_out", bodies["out"], R_, S_, orows, wo_T, a_out, hsel, Tq=Tq,
                tq=tq, D=D, cp=cp, mm=mm, ar=ar, a2a=a2a, ag=ag)

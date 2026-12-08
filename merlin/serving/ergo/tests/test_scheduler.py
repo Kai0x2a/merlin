@@ -160,7 +160,8 @@ def test_device_profiles_env_and_options():
         rows = [int(x) for x in env["ERGO_DECODE_ROWS"].split(",")]
         assert rows == sorted(rows), name
         opts = dict(o.split("=", 1) for o in S.get(name).engine_options.split(";"))
-        assert opts["local_attn"] == "fused" and opts["moe_decode"] == "nki" and opts["moe_prefill"] == "nki2", name
+        assert opts["moe_decode"] == "nki" and opts["moe_prefill"] == "nki2", name
+        assert opts["local_attn"] == ("fused" if name == "C1" else "torch"), name
     assert min(int(x) for x in _env("C32")["ERGO_DECODE_ROWS"].split(",")) >= 8
 
 
@@ -178,9 +179,12 @@ def test_c1_and_c32_profile_config():
 
     p32 = S.get("C32")
     o32 = dict(o.split("=", 1) for o in p32.engine_options.split(";"))
-    assert o32["block"] == "1" and o32["local_attn"] == "fused"
-    assert _env("C32").get("ERGO_PIPELINE", "0") == "0"
-    assert p32.dspark_n == 3 and p32.dspark_batch == 1 and "ERGO_DSPARK_WINDOW" not in _env("C32")
+    assert o32["block"] == "1" and o32["local_attn"] == "torch" and o32["cp_prefill_flat"] == "2"
+    e32 = _env("C32")
+    assert e32.get("ERGO_PIPELINE", "0") == "0"
+    assert e32["ERGO_CP_FLAT_PAGES"] == "64" and e32["ERGO_MOE_DEC_RED_BF16"] == "1"
+    assert e32["ERGO_WARMUP_TRANSITIONS"] == "1" and e32["ERGO_WARMUP_PAST_GATE"] == "1"
+    assert p32.dspark_n == 3 and p32.dspark_batch == 1 and "ERGO_DSPARK_WINDOW" not in e32
     from merlin.serving.ergo.service.spec_batch import BatchSpecScheduler
     assert isinstance(make_scheduler(p32, 4, 64, 32, host_pages=8, max_seqs=8), BatchSpecScheduler)
 
@@ -452,3 +456,54 @@ def test_prefill_seqs_per_group_caps_pieces():
                 outs.setdefault(rid, []).append(tok)
         assert outs == {rid: expected(p, 5) for rid, p in enumerate(ps)}
         assert (multi > 0) if cap == 0 else (multi == 0), (cap, multi)
+
+
+def test_frontend_absent_max_tokens_defaults_to_kv_span():
+    """Upstream 907671e: when one group's KV span is below max_context (e.g. C32 v4 741,376 < 1,048,576), an absent
+    max_tokens defaults to min(max_context, kv_tokens) - len(prompt) instead of returning 400, while an explicit
+    max_tokens exceeding kv_tokens is still rejected with 400."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.service.frontend import Service
+
+    svc = object.__new__(Service)
+    svc.ready, svc.stopping = True, False
+    svc.prof = replace(S.PROFILES["STUB"], max_context=1_048_576, greedy_default=True)
+    svc.replicas = [SimpleNamespace(info={"kv": {"global_pages": 4, "cp": 1}})]  # kv_tokens = 512
+    svc.tok_pool = None
+    submitted = []
+
+    def fake_encode(chat, body):
+        return list(range(body["_n"])), False
+
+    def fake_submit(ids, max_tokens, ignore_eos, cache_salt):
+        submitted.append((len(ids), max_tokens))
+        return SimpleNamespace()
+
+    async def fake_respond(request, req, chat, p, n_prompt, thinking):
+        return SimpleNamespace(status=200, text="ok")
+
+    svc._encode = fake_encode
+    svc.submit = fake_submit
+    svc._respond = fake_respond
+
+    class FakeReq:
+        def __init__(self, body):
+            self._body = body
+
+        async def json(self):
+            return self._body
+
+    async def run_cases():
+        r_over = await svc._generate(FakeReq({"_n": 20, "max_completion_tokens": 700_000}), chat=True)
+        r_def = await svc._generate(FakeReq({"_n": 20}), chat=True)
+        r_small = await svc._generate(FakeReq({"_n": 20, "max_completion_tokens": 7}), chat=True)
+        r_too_long = await svc._generate(FakeReq({"_n": 600}), chat=True)
+        return r_over, r_def, r_small, r_too_long
+
+    r_over, r_def, r_small, r_too_long = asyncio.run(run_cases())
+    assert r_over.status == 400 and "kv capacity" in r_over.text.lower()
+    assert r_def.status == 200 and r_small.status == 200
+    assert r_too_long.status == 400 and "kv capacity" in r_too_long.text.lower() and "max_tokens" not in r_too_long.text
+    assert submitted == [(20, 492), (20, 7)]
