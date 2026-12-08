@@ -28,7 +28,8 @@ C3 = 0x80008000 - (1 << 32)
 
 def expert_ffn_mxfp4(x, upq, ups, dnq, dns, item_e, n_items, variant="full"):
     """variant: "full" (production shape) or a profiling ablation: "noload" (no weight DMA), "noextract" (skip the bit
-    extraction), "nomul" (copy instead of scale multiply); "fixed*" runs 2 items (neuron-explorer capture)."""
+    extraction), "nomul" (copy instead of scale multiply), "dmaonly" (weight DMA only), "peonly" (TensorE matmuls on stale
+    SBUF only; both are timing probes, numerically meaningless); "fixed*" runs 2 items (neuron-explorer capture)."""
     W = item_e.shape[0] - 1
     E_L = upq.shape[0]
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
@@ -77,7 +78,7 @@ def expert_ffn_mxfp4(x, upq, ups, dnq, dns, item_e, n_items, variant="full"):
     cnt = [0]  # global block counter (ring slots / buffers): python-level, the loop body is traced once
 
     def block_dma(wsrc, off, pattern, slot):
-        if variant.endswith("noload"):
+        if variant.endswith(("noload", "peonly")):
             return
         q = queues[cnt[0] % 2]
         nisa.dma_copy(dst=wring[:, slot, :], src=wsrc.ap(pattern=pattern, offset=off, scalar_offset=eid, indirect_dim=0),
@@ -85,6 +86,8 @@ def expert_ffn_mxfp4(x, upq, ups, dnq, dns, item_e, n_items, variant="full"):
 
     def unpack(slot, bi, S_ap):
         """packed block (ring slot) -> wb[bi] [P, NK, IH] bf16 (exact weights)."""
+        if variant.endswith(("dmaonly", "peonly")):  # isolate DMA / TensorE: no unpack at all
+            return wb[bi % NWB]
         w32 = wring[:, slot, :].view(i32).reshape((P, NK, 256))
         r = rbuf[bi % NRB].reshape((P, NK, 1024))
         a3 = tmpa.reshape((P, NK, 256))
@@ -142,8 +145,9 @@ def expert_ffn_mxfp4(x, upq, ups, dnq, dns, item_e, n_items, variant="full"):
             for j in range(NK):
                 kt = b * NK + j
                 for c in range(IH // CW):
-                    nisa.nc_matmul(dst=ps_u[c], stationary=xT[:, kt, :], moving=wbt[:, j, c * CW:(c + 1) * CW],
-                                   accumulate=kt > 0)
+                    if not variant.endswith("dmaonly"):
+                        nisa.nc_matmul(dst=ps_u[c], stationary=xT[:, kt, :], moving=wbt[:, j, c * CW:(c + 1) * CW],
+                                       accumulate=kt > 0)
         for c in range(IH // CW):
             nisa.activation(dst=hr[:, c * CW:(c + 1) * CW], op=nl.relu, data=ps_u[c])
         nisa.tensor_tensor(dst=hb, data1=hr, data2=hr, op=nl.multiply, engine=vec)
@@ -169,8 +173,9 @@ def expert_ffn_mxfp4(x, upq, ups, dnq, dns, item_e, n_items, variant="full"):
                 for j in range(NK):
                     ib = b * NK + j
                     for c in range(IH // CW):
-                        nisa.nc_matmul(dst=ps_y[c], stationary=hT[:, ib, :], moving=wbt[:, j, c * CW:(c + 1) * CW],
-                                       accumulate=ib > 0)
+                        if not variant.endswith("dmaonly"):
+                            nisa.nc_matmul(dst=ps_y[c], stationary=hT[:, ib, :], moving=wbt[:, j, c * CW:(c + 1) * CW],
+                                           accumulate=ib > 0)
             for c in range(IH // CW):
                 nisa.tensor_copy(dst=y_sb[:, c * CW:(c + 1) * CW], src=ps_y[c], engine=vec)
             nisa.dma_copy(dst=y.ap(pattern=[[H, Tb], [1, IH]], offset=p * W * Tb * H + q * IH, scalar_offset=pos,
