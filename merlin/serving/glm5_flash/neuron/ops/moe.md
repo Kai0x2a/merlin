@@ -1141,11 +1141,9 @@ floor (DMA active ~45 us per item): the next lever is the stream or the loop, no
 
 ## Issue 17 items 1-2: the 2048 < M <= 8192 prefill kernel (opt-in) and the routing map's ceiling
 
-**Item 1: `GLM_MOE_PREFILL_SMALL_M` (opt-in, default off: main's dispatch).** Values:
-- `ipr`: `fp8_prefill_ipr` at 2048 < M <= 8192. This is bitwise ipz. The engine's bf16 partial keeps the fp32 kernel + one cast there, so it stays bitwise main.
-- `iprbh`: as `ipr`, and the bf16 partial runs the bf16 twin `fp8_prefill_iprbh` in that range, as M > 8192 already does. That is not bitwise main: it rounds once per expert touch rather than one cast at the end. Rel vs fp32 is 1.8e-3 on crit routing and 3.0e-3 on random routing, the same numerics as M 16384.
-
-M <= 2048 keeps ipz either way (`PREFILL_SMALL_M_MIN`; `moe.bf16_twin_served`).
+**Item 1: `GLM_MOE_PREFILL_SMALL_M=1` (opt-in, default off: main's dispatch).**
+- When set to `1`, `2048 < M <= 8192` uses `fp8_prefill_ipr` on fp32 partials and its bf16 twin `fp8_prefill_iprbh` on bf16 partials (as `M > 8192` already does). That is not bitwise main: it rounds once per expert touch rather than one cast at the end. Rel vs fp32 is 1.8e-3 on crit routing and 3.0e-3 on random routing, the same numerics as M 16384.
+- `M <= 2048` keeps `ipz` either way (`PREFILL_SMALL_M_MIN`).
 
 Device measurements:
 - Setup: trn2.3xlarge, one LNC2 core, standalone NKI -> NEFF -> nrt.
@@ -1188,7 +1186,7 @@ Device measurements:
 | AGENTX_UC_C1 / c1-long | kernel only (10 tiles, r 1.079) | 1.042 | -1.3 % | +1.7 % |
 | AGENTX_UC_C1 / c1-long | + cast | 0.985 | +0.5 % | -0.6 % |
 
-**Recommendation:** GLM_MOE_PREFILL_SMALL_M=iprbh for AGENTX_UC_C32. Leave it off for AGENTX_UC_C1 until a step-time A/B settles the cast.
+**Recommendation:** `GLM_MOE_PREFILL_SMALL_M=1` for AGENTX_UC_C32. Leave it off for AGENTX_UC_C1 until a step-time A/B settles the cast.
 
 **Not verified on this host** (no torch_xla, checkpoint, or real routing dumps): the self-test on real shards with the flag, real per-layer routing, and step times.
 
