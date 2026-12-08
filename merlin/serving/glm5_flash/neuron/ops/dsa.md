@@ -968,7 +968,7 @@ head's logits can start.
 
 The scan above reads every superblock up to the chunk's last row for every 128-row block, although each row keeps only
 512 pools (2048 keys). With `GLM_DSA_PREFILL_UNION=1` (read at import; default off keeps the scan, unchanged; buckets of
-at least `GLM_DSA_PREFILL_UNION_MIN_C` tokens, default 131072) `dsa.arena_prefill_attn` attends, per block, to the UNION
+at least `dsa.PREFILL_UNION_MIN_C` = 131072 tokens, a module constant) `dsa.arena_prefill_attn` attends, per block, to the UNION
 of its rows' selected pools:
 
 - `dsa.arena_union_prep` (torch, static shapes, no host sync): per block the union U of the rows' selected pools plus the

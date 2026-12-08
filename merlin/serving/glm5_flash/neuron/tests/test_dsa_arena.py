@@ -154,7 +154,8 @@ def _union_inputs(T, C, start, seed, row_tp=1):
     return sel, selg, pos
 
 
-@pytest.mark.parametrize("T,C,start,row_tp", [(256, 16384, 12000, 1), (512, 8192, 6000, 2), (256, 8192, 6013, 1)])
+@pytest.mark.parametrize("T,C,start,row_tp", [(256, 16384, 12000, 1), (512, 8192, 6000, 2), (256, 8192, 6013, 1),
+                                              (1024, 8192, 6000, 2), (2048, 16384, 12000, 2)])  # gof != bof for nblk >= 8
 @pytest.mark.parametrize("packed", [False, True])
 def test_union_prep_reconstructs_selection(T, C, start, row_tp, packed):
     """The union representation (ids_t, mc, aux) names exactly each row's selected pools plus its open tail keys, the
@@ -189,7 +190,7 @@ def test_union_prep_reconstructs_selection(T, C, start, row_tp, packed):
     assert int(trips[0, 0]) == max(tiles, 1) and (trips == trips[0]).all()
 
 
-@pytest.mark.parametrize("T,C,start,row_tp", [(256, 8192, 6016, 1), (512, 8192, 6000, 2)])
+@pytest.mark.parametrize("T,C,start,row_tp", [(256, 8192, 6016, 1), (512, 8192, 6000, 2), (1024, 8192, 6000, 2)])
 def test_union_kernel_matches_reference(T, C, start, row_tp):
     """The pool-union kernel (the NKI CPU simulator, numpy in / out) matches the fp32 reference to 4e-3 and itself
     bitwise, on a correlated selection whose union needs fewer tiles than the bucket has superblocks."""

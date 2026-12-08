@@ -1298,11 +1298,11 @@ def use_arena_prefill_kernel(fn):
 
 
 # Issue #16, the pool-union form (opt-in, GLM_DSA_PREFILL_UNION=1, read at import; default off = the superblock scan
-# above, unchanged): for buckets of at least GLM_DSA_PREFILL_UNION_MIN_C tokens (default 131072) each 128-row block
+# above, unchanged): for buckets of at least PREFILL_UNION_MIN_C (131072) tokens each 128-row block
 # attends only to the UNION of its rows' selected 4-key pools (`arena_union_prep`), gathered into 512-pool tiles, so a
 # block runs `ceil(|union| / 512)` tiles instead of the bucket's C / ARENA_PAGE superblocks. See dsa.md.
 PREFILL_UNION = os.environ.get("GLM_DSA_PREFILL_UNION", "0") == "1"
-PREFILL_UNION_MIN_C = int(os.environ.get("GLM_DSA_PREFILL_UNION_MIN_C", "131072"))
+PREFILL_UNION_MIN_C = 131072  # buckets below this keep the scan (module constant; tests lower it)
 
 
 def _make_arena_union_kernel():
@@ -1415,8 +1415,8 @@ def arena_union_prep(poolsel, pos, base, C: int, row_tp: int = 1):
     ids_t = torch.cat(ids_l)
     mc = torch.cat(mc_l)
     ucnt = torch.stack(ucnt_l)
-    kslot = torch.cat([kslot_l[bof[b]] for b in range(nblk)])
-    cnt = torch.cat([cnt_l[bof[b]] for b in range(nblk)])
+    kslot = torch.cat([kslot_l[gof[b]] for b in range(nblk)])  # mask block g holds chunk block bof[g]'s rows
+    cnt = torch.cat([cnt_l[gof[b]] for b in range(nblk)])
     aux = torch.stack([kslot.to(torch.float32), cnt.to(torch.float32), torch.zeros(T, device=dev),
                        torch.zeros(T, device=dev)], -1).contiguous()
     tiles = torch.clamp(torch.div(ucnt + 511, 512, rounding_mode="floor").max(), 1, UT).to(torch.int32)
