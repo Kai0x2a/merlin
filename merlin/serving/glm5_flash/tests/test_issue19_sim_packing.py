@@ -167,3 +167,43 @@ def test_xmove_cost_is_priced_per_page_and_snapshot():
     m = Glm5CostModel(Glm5CostConfig.agentx_uc_c32())
     step = StepSummary(step_kind="prefill", groups_total=4, groups_busy=1, extra={"xmove_pages": 9, "xmove_snaps": 1})
     assert m._kv_ops_ms(step) == 9 * 2.0 + 10.0
+
+
+# ------------------------------------------------------------------- option A: TP16 x DP2 (cost model + replay layout)
+def _cost(**kw):
+    from merlin.serving.glm5_flash.sim.cost_model import Glm5CostConfig, Glm5CostModel
+
+    return Glm5CostModel(Glm5CostConfig.agentx_uc_c32().with_overrides(kw))
+
+
+def test_wide_tp_prices_the_tp8_per_rank_shape_times_the_j41_ratio():
+    from merlin.sim.schema import StepSummary
+
+    tp8, tp16 = _cost(), _cost(tp=16, dp=2, arena_cp=16)
+
+    def pre(t, c, groups):
+        return StepSummary(step_kind="prefill", groups_total=groups, groups_busy=groups, prefill_chunk=t,
+                           max_context=c, extra={"shape_t": t, "shape_c": c, "host_snap_ops": 1})
+
+    def ver(b, c, groups):
+        return StepSummary(step_kind="verify", groups_total=groups, groups_busy=groups, decode_rows=b * groups,
+                           verify_blocks=b * groups // 4, draft_tokens=3, max_context=c,
+                           extra={"shape_b": b, "shape_c": c, "pipelined": True})
+
+    for c, r in ((65536, 1.094), (131072, 1.119), (32768, 1.094), (1048576, 1.119)):  # (flat past the probes)
+        assert abs(tp16.price_step(pre(4096, c, 2)).device_ms - r * tp8.price_step(pre(2048, c, 4)).device_ms) < 1e-6
+    for c, r in ((32768, 1.111), (131072, 1.154), (393216, 1.105)):
+        assert abs(tp16.price_step(ver(32, c, 2)).device_ms - r * tp8.price_step(ver(16, c, 4)).device_ms) < 1e-6
+    mid = tp16._ratio_at(tp16.cfg.wide_tp_verify_ratio, 65536, False)
+    assert 1.111 < mid < 1.154
+    # the host snapshot moves half the bytes per rank (KDA heads split over 16 ranks)
+    assert abs(tp16.price_step(pre(4096, 65536, 2)).kv_transfer_ms - tp8.price_step(pre(2048, 65536, 4)).kv_transfer_ms / 2) < 1e-9
+    assert _cost(tp=16, dp=2, arena_cp=16, wide_tp_extrapolate=True)._ratio_at(
+        tp16.cfg.wide_tp_prefill_ratio, 262144, True) > 1.119
+
+
+def test_tp16_layout_replays():
+    ev = R.build_agentx_sticky_trace(seed=3, n_lanes=8, sessions=2, turns=3)
+    s, st = R.run_replay("AGENTX_UC_C32", ev, mtp_k=3, profile_overrides=R.OPTION_A_PROFILE,
+                         cost_overrides=R.OPTION_A_COST)
+    assert len(st["prefill_steps_by_groups"]) == 2 and s.to_dict()["completed_requests"] == len(ev)

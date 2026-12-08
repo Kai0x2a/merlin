@@ -63,6 +63,8 @@ python3 -m merlin.serving.glm5_flash.sim.replay \
 python3 -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-sticky
 # ... and project issue 19 option B (xmove: migrate a sticky prefix to a free DP group; sim-only, no engine ops yet)
 python3 -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-sticky --compare-xmove
+# ... and option A (TP16 x DP2 per replica, priced with the j41 TP16 / TP8 step ratios)
+python3 -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-sticky --compare-option-a
 
 # Verify simulator-vs-silicon calibration checkpoints (16/16 within +-3.5%)
 python3 -m merlin.sim align merlin/serving/glm5_flash/sim/baselines/alignment.json --strict

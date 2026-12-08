@@ -303,6 +303,17 @@ def _parse_kv(items: list[str]) -> dict[str, Any]:
     return out
 
 
+# Issue 19 option A (glm-agentx-uc-c32 plan 14): each 32-core replica as TP16 x DP2 instead of TP8 x DP4 -- 8 request
+# slots and 32 verify rows per group, every prefill row bucket doubled (4096 chunk, 2048 long, 1024 huge / small: the
+# per-rank shapes of TP8's), the arena CP-16 striped (the same physical pages per rank: 2x the logical tokens per group),
+# 16 half-size KDA snapshot slots per group (the same HBM per rank), coalesce G2 H8. The cost model prices it with the
+# j41 TP16 / TP8 step ratios (Glm5CostConfig.wide_tp_*). `--option-a` / `--compare-option-a` apply both.
+OPTION_A_PROFILE = {"tp": 16, "slots": 9, "rows_per_group": 8, "chunk": 4096, "spec_rows": "32", "arena_cp": 16,
+                    "long_chunk": 2048, "huge_chunk": 1024, "small_prefill": "1024", "coalesce": "2,8",
+                    "kda_snaps": 16}
+OPTION_A_COST = {"tp": 16, "dp": 2, "arena_cp": 16}
+
+
 def _apply_profile_overrides(prof: S.Profile, overrides: dict[str, Any]) -> S.Profile:
     kw: dict[str, Any] = {}
     for k, v in overrides.items():
@@ -508,13 +519,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--compare-bench", action="append", default=[], help="Candidate 1-chip L1 bench JSONL file(s)")
     ap.add_argument("--xmove", action="store_true", help="Issue 19: cross-group prefix migration on sticky waits (sim-only)")
     ap.add_argument("--compare-xmove", action="store_true", help="Candidate = baseline + --xmove (A/B)")
+    ap.add_argument("--option-a", action="store_true", help="Issue 19 option A: TP16 x DP2 layout (OPTION_A_PROFILE / _COST)")
+    ap.add_argument("--compare-option-a", action="store_true", help="Candidate = baseline + --option-a (A/B)")
     ap.add_argument("--json-out", type=Path, default=None)
     ns = ap.parse_args(argv)
 
     tp = Path(ns.trace)
     trace = load_trace(tp, max_requests=ns.max_requests) if tp.exists() else build_synthetic_trace(ns.trace, seed=ns.seed)
-    base_prof_ov = _parse_kv(ns.profile_override)
-    base_cost_ov = _parse_kv(ns.cost_override)
+    base_prof_ov = {**(OPTION_A_PROFILE if ns.option_a else {}), **_parse_kv(ns.profile_override)}
+    base_cost_ov = {**(OPTION_A_COST if ns.option_a else {}), **_parse_kv(ns.cost_override)}
 
     base, bstats = run_replay(
         ns.profile,
@@ -530,9 +543,10 @@ def main(argv: list[str] | None = None) -> int:
     _print_single("Baseline", base, bstats)
     out_obj: dict[str, Any] = {"baseline": {**base.to_dict(), "scheduler": bstats}}
 
-    if ns.compare_cost or ns.compare_profile or ns.compare_bench or ns.compare_xmove:
-        cand_prof_ov = {**base_prof_ov, **_parse_kv(ns.compare_profile)}
-        cand_cost_ov = {**base_cost_ov, **_parse_kv(ns.compare_cost)}
+    if ns.compare_cost or ns.compare_profile or ns.compare_bench or ns.compare_xmove or ns.compare_option_a:
+        a_prof, a_cost = (OPTION_A_PROFILE, OPTION_A_COST) if ns.compare_option_a else ({}, {})
+        cand_prof_ov = {**base_prof_ov, **a_prof, **_parse_kv(ns.compare_profile)}
+        cand_cost_ov = {**base_cost_ov, **a_cost, **_parse_kv(ns.compare_cost)}
         cand, cstats = run_replay(
             ns.profile,
             trace,
