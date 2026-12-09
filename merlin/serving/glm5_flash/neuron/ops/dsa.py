@@ -1367,6 +1367,22 @@ def arena_prefill_trips(start, T: int, C: int, base, ntok: int):
     return torch.clamp(torch.minimum(tr, room), 1, nsb).to(torch.int32).view(T // 128, 1)
 
 
+def _cumsum_2level(x, L: int = 256):
+    """Inclusive cumsum of a 1-D int32 vector (length a multiple of L) as two short cumsums: the full-length cumsum
+    lowers quadratically on device (29 ms per 32768 pools at C = 131072 vs 0.3 ms here)."""
+    w = x.view(-1, L).cumsum(1)
+    tot = w[:, -1]
+    return (w + (tot.cumsum(0) - tot)[:, None]).reshape(-1)
+
+
+def _unpack_u8(packed):
+    """`unpack_pools` as 0 / 1 uint8 in one broadcast shift (the int32 stack form writes 4 B per pool; on device the
+    unpack was 28 of the prep's 47 ms per 2048-row chunk at C = 131072)."""
+    sh = torch.arange(8, device=packed.device, dtype=torch.int32)
+    bits = ((packed.to(torch.int32)[..., None] >> sh) & 1).to(torch.uint8)  # int32 bit ops: uint8 `& 1` fails ISA validation
+    return bits.reshape(*packed.shape[:-1], packed.shape[-1] * 8)
+
+
 def arena_union_prep(poolsel, pos, base, C: int, row_tp: int = 1):
     """The pool-union representation of a chunk's selection (static shapes, no host sync). poolsel [T, P] bool or packed
     [T, P / 8] (`pack_pools`), rows in the kernel's mask order (`row_tp`: the TP split's gathered blocks); pos [T] int32
@@ -1395,18 +1411,19 @@ def arena_union_prep(poolsel, pos, base, C: int, row_tp: int = 1):
     ids_l, mc_l, kslot_l, cnt_l, ucnt_l = [], [], [], [], []
     for g in range(nblk):
         rows = poolsel[g * 128:(g + 1) * 128]
-        sb = unpack_pools(rows) if packed else rows.to(torch.bool)  # [128, P]
+        sb = _unpack_u8(rows) if packed else rows.to(torch.uint8)  # [128, P] 0 / 1
         pos_g = pos[bof[g] * 128:(bof[g] + 1) * 128]
         nvis = torch.div(pos_g + 1, KPOOL, rounding_mode="floor")
         cnt = pos_g + 1 - KPOOL * nvis
         oi = nvis.clamp(max=P - 1)
         opened = ((cnt > 0) & (nvis < P)).to(torch.int32)
-        u = sb.any(0) | (torch.zeros(P, dtype=torch.int32, device=dev).scatter_add_(0, oi, opened) > 0)
-        cs = u.to(torch.int32).cumsum(0)
-        dest = torch.where(u, (cs - 1).to(torch.int64), torch.full_like(iota, UMAX))  # unselected: the dump slot
-        ids = torch.zeros(UMAX + 1, dtype=torch.int64, device=dev).scatter_(0, dest, iota)[:UMAX]
+        u = (sb.amax(0) > 0) | (torch.zeros(P, dtype=torch.int32, device=dev).scatter_add_(0, oi, opened) > 0)
+        cs = _cumsum_2level(u.to(torch.int32)) if P % 256 == 0 else u.to(torch.int32).cumsum(0)
+        dest = torch.where(u, (cs - 1).to(torch.int64), UMAX + iota)  # unselected: a private dump slot (no duplicate
+        # indices: a shared one serializes the scatter on device, 90 ms vs 24 ms per chunk at a 10% union)
+        ids = torch.zeros(UMAX + P, dtype=torch.int64, device=dev).scatter_(0, dest, iota)[:UMAX]
         valid = slots < cs[-1]
-        mc_l.append(pack_pools(sb[:, ids] & valid[None, :]).reshape(128 * UT, ARENA_PAGE // KPOOL // 8))
+        mc_l.append(pack_pools(sb.t().contiguous().index_select(0, ids).t().contiguous().bool() & valid[None, :]).reshape(128 * UT, ARENA_PAGE // KPOOL // 8))
         ids_l.append((ids + torch.div(base[0], KPOOL, rounding_mode="floor")).to(torch.int32)
                      .view(UT, 4, 128).permute(0, 2, 1).reshape(UT, 512))
         kslot_l.append(cs[oi] - 1)
