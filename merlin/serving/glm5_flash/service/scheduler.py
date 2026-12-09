@@ -288,7 +288,7 @@ class ReplicaScheduler:
                                      page_bytes=int(prefix.get("page_bytes", 0)),
                                      snap_bytes=int(prefix.get("snap_bytes", 0)),
                                      xmove=bool(prefix.get("xmove", False)),  # (issue 19: sim-only)
-                                     memo=bool(prefix.get("memo", False)))  # (issue 14: GLM_ADMIT_MEMO=1)
+                                     memo=bool(prefix.get("memo", True)))  # (issue 14: default on)
             self.space = self.cache.free  # (the cache owns the free lists)
             self.take_snapshots = bool(prefix.get("snapshots", True))
         self.syn = None

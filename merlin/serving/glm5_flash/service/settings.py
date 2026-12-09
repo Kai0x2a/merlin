@@ -450,16 +450,14 @@ SNAP_ALIGN_DEFAULT = 2048
 def prefix_config(ecfg, prof: Profile | None = None) -> dict | None:
     """The scheduler's prefix-reuse settings (None: off). GLM_PREFIX_COPY=0: no page copies (in-place reuse only);
     GLM_SNAP_ALIGN: snapshot positions' alignment (SNAP_ALIGN_DEFAULT 2048: every prefill chunk on the 2048 grid; 64,
-    the KDA chunk). GLM_ADMIT_MEMO=1 (issue 14): memoized admission retries (`PrefixCache(memo=True)`: the same
-    decisions, without re-hashing / re-looking-up a waiting request whose inputs did not change)."""
+    the KDA chunk)."""
     n = int(getattr(ecfg, "kda_snaps", 0) or 0)
     if not n:
         return None
     return {"snaps": n, "copy": os.environ.get("GLM_PREFIX_COPY", "1") != "0",
             "snapshots": os.environ.get("GLM_NO_SNAPSHOT", "") != "1",  # (diagnostics: no snapshot is ever taken)
             "align": int(os.environ.get("GLM_SNAP_ALIGN", str(SNAP_ALIGN_DEFAULT))),
-            "host_bytes": host_tier_bytes(prof),
-            "memo": os.environ.get("GLM_ADMIT_MEMO", "") == "1"}
+            "host_bytes": host_tier_bytes(prof)}
 
 
 def host_tier_bytes(prof: Profile | None = None) -> int:

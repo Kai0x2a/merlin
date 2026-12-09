@@ -1,4 +1,4 @@
-"""Issue 14 (CPU, no Neuron SDK): the memoized admission (`PrefixCache(memo=True)`, GLM_ADMIT_MEMO=1) makes the same
+"""Issue 14 (CPU, no Neuron SDK): the memoized admission (`PrefixCache(memo=True)`, the default) makes the same
 decisions as the unmemoized one. Randomized multi-turn sessions with many requests waiting at once (sticky deep hits on a
 full group, no room anywhere, host-tier spill / fill, cancels of waiting requests) are run by two schedulers, memo off
 and on; every plan (kind, shape, ops), emitted token, admission, cache counter (but the memo's own) and the cache's
@@ -139,10 +139,10 @@ def test_wait_verdict_reused_until_state_or_mask_changes():
     assert 2 not in c._wmemo and 2 not in c._hmemo
 
 
-def test_memo_off_by_default(monkeypatch):
-    monkeypatch.delenv("GLM_ADMIT_MEMO", raising=False)
-    assert PrefixCache(2, 64 * PAGE, 4).memo is False
+def test_memo_on_by_default():
+    assert PrefixCache(2, 64 * PAGE, 4).memo is True
     prof = S.PROFILES["AGENTX_C22"]
-    assert S.prefix_config(S.engine_config(prof=prof), prof)["memo"] is False
-    monkeypatch.setenv("GLM_ADMIT_MEMO", "1")
-    assert S.prefix_config(S.engine_config(prof=prof), prof)["memo"] is True
+    e = dataclasses.replace(S.engine_config(prof=prof), mtp_k=prof.mtp_k)
+    sc = ReplicaScheduler(e, S.EOS_IDS, chunk=prof.chunk, max_rows=2, warmed=S.warm_shapes(e), strict=True,
+                          spec={"mode": "real", "al": 3.0}, continuous=True, prefix=S.prefix_config(e, prof))
+    assert sc.cache is not None and sc.cache.memo is True

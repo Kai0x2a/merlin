@@ -80,7 +80,7 @@ dropped (moved: the prefix now lives in H), a live one is kept (forked). Host-ti
 An export must land before its import (the engine would order the two groups' ops); G's pages / snapshot slot may be
 reused right after its export op is queued, as with a spill.
 
-Admission memo (issue 14; PrefixCache(memo=True), off by default, GLM_ADMIT_MEMO=1). A request that waits is offered
+Admission memo (issue 14; on by default, PrefixCache(memo=False) turns it off). A request that waits is offered
 again on every admission pass (twice per serving iteration), and each offer re-hashes its prompt's pages and re-runs
 the LCP lookups. With the memo, each request's page hashes are computed once while it waits, and a "wait" verdict
 is reused while its inputs stay unchanged: the cache's state (`version`, bumped by every admission that is not a wait
@@ -221,14 +221,14 @@ class Decision:
 class PrefixCache:
     def __init__(self, dp: int, arena_tokens: int, nsnap: int, sticky: int = STICKY, copy: bool = True,
                  align: int = SNAP_ALIGN, gran: int = PAGE, host_bytes: int = 0, page_bytes: int = 0,
-                 snap_bytes: int = 0, host_min: int = HOST_MIN, xmove: bool = False, memo: bool = False):
+                 snap_bytes: int = 0, host_min: int = HOST_MIN, xmove: bool = False, memo: bool = True):
         """gran (AgentX stage 3a): the extent granule and the scratch region, a multiple of PAGE: PAGE on a replicated
         arena; a stripe (arena_cp pages) on a CP-striped one, whose logical page p lives on rank p % arena_cp, so
         stripe-aligned extents keep every page copy (src page i -> dst page i) on one rank. A copy op then carries
         up to COPY_PAGES pages per rank (COPY_PAGES x gran / PAGE logical pages).
         host_bytes (plan 2): the host tier's budget per rank (0: off); page_bytes / snap_bytes: the host bytes of one
         physical arena page / one KDA snapshot on a rank. xmove (issue 19, sim-only): migrate a sticky hit to another
-        group instead of waiting (module docstring). memo (issue 14): reuse unchanged wait verdicts and per-request page
+        group instead of waiting (module docstring). memo (issue 14, default on): reuse unchanged wait verdicts and per-request page
         hashes (module docstring, "Admission memo")."""
         assert gran % PAGE == 0, gran
         assert arena_tokens % gran == 0 and arena_tokens > gran, (arena_tokens, gran)
