@@ -80,6 +80,15 @@ dropped (moved: the prefix now lives in H), a live one is kept (forked). Host-ti
 An export must land before its import (the engine would order the two groups' ops); G's pages / snapshot slot may be
 reused right after its export op is queued, as with a spill.
 
+Admission memo (issue 14; PrefixCache(memo=True), off by default, GLM_ADMIT_MEMO=1). A request that waits is offered
+again on every admission pass (twice per serving iteration), and each offer re-hashes its prompt's pages and re-runs
+the LCP lookups. With the memo, each request's page hashes are computed once while it waits, and a "wait" verdict
+is reused while its inputs stay unchanged: the cache's state (`version`, bumped by every admission that is not a wait
+and by every snapshot / release; a wait changes nothing but `tick` and the counters) and the groups' slot mask
+(ok(g) for every g). The verdict is a pure function of those, the request's prompt / salt / prefill end / span, so
+the decisions, ops, `tick` and counters are identical to the unmemoized cache; stats "waits_memo" / "hash_memo"
+count the reuses.
+
 Isolation. Reuse needs token-for-token equality of the prompt up to r (exact LCP on the host ids) and the same salt
 (`cache_salt` of the request, None by default); different sessions of the AgentX corpus differ from their first user
 message on (the per-session `[rid:...]` marker), so they share no snapshot.
@@ -212,14 +221,15 @@ class Decision:
 class PrefixCache:
     def __init__(self, dp: int, arena_tokens: int, nsnap: int, sticky: int = STICKY, copy: bool = True,
                  align: int = SNAP_ALIGN, gran: int = PAGE, host_bytes: int = 0, page_bytes: int = 0,
-                 snap_bytes: int = 0, host_min: int = HOST_MIN, xmove: bool = False):
+                 snap_bytes: int = 0, host_min: int = HOST_MIN, xmove: bool = False, memo: bool = False):
         """gran (AgentX stage 3a): the extent granule and the scratch region, a multiple of PAGE: PAGE on a replicated
         arena; a stripe (arena_cp pages) on a CP-striped one, whose logical page p lives on rank p % arena_cp, so
         stripe-aligned extents keep every page copy (src page i -> dst page i) on one rank. A copy op then carries
         up to COPY_PAGES pages per rank (COPY_PAGES x gran / PAGE logical pages).
         host_bytes (plan 2): the host tier's budget per rank (0: off); page_bytes / snap_bytes: the host bytes of one
         physical arena page / one KDA snapshot on a rank. xmove (issue 19, sim-only): migrate a sticky hit to another
-        group instead of waiting (module docstring)."""
+        group instead of waiting (module docstring). memo (issue 14): reuse unchanged wait verdicts and per-request page
+        hashes (module docstring, "Admission memo")."""
         assert gran % PAGE == 0, gran
         assert arena_tokens % gran == 0 and arena_tokens > gran, (arena_tokens, gran)
         assert align % SNAP_ALIGN == 0 and PAGE % align == 0, align
@@ -237,7 +247,7 @@ class PrefixCache:
         self.stats = dict(lookups=0, hits=0, misses=0, inplace=0, copies=0, copied_pages=0, waits=0, prompt_tokens=0,
                           cached_tokens=0, snapshots=0, snapshot_skipped=0, snap_evictions=0, evictions=0,
                           evicted_tokens=0, host_spills=0, host_spilled_tokens=0, host_hits=0, host_tokens=0,
-                          host_drops=0, xmoves=0, xmoved_pages=0, xmoved_tokens=0)
+                          host_drops=0, xmoves=0, xmoved_pages=0, xmoved_tokens=0, waits_memo=0, hash_memo=0)
         # host tier (plan 2)
         self.host_bytes, self.page_bytes, self.snap_bytes = int(host_bytes), int(page_bytes), int(snap_bytes)
         self.host_min = int(host_min)
@@ -251,6 +261,11 @@ class PrefixCache:
         self.pending: list[list[tuple]] = [[] for _ in range(dp)]  # ops queued by drops (spills, host frees)
         self.xmove = bool(xmove)
         self.next_xid = 1
+        # admission memo (issue 14)
+        self.memo = bool(memo)
+        self.version = 0  # bumped by every state change a wait verdict depends on
+        self._wmemo: dict = {}  # rid -> (version, prompt, salt, pre, need, ok mask, verdict group)
+        self._hmemo: dict = {}  # rid -> (prompt, salt, page hashes)
 
     # ------------------------------------------------------------------ arena free list
     def free_tokens(self) -> list[int]:
@@ -450,7 +465,25 @@ class PrefixCache:
         self.pending[h.group].append(("hdrop", h.hid))
         self.stats["host_drops"] += 1
 
-    def host_lookup(self, prompt, salt, limit: int) -> list[tuple[int, int, HostEntry]]:
+    def _hashes(self, prompt, salt, n: int, key) -> list[bytes]:
+        """page_hashes(prompt, n, salt), kept per request (key: its rid) under the memo (chained: a prefix of a longer
+        list is the shorter list)."""
+        if key is None:
+            return page_hashes(prompt, n, salt)
+        m = self._hmemo.get(key)
+        if m is not None and m[0] is prompt and m[1] == salt and len(m[2]) >= n:
+            self.stats["hash_memo"] += 1
+            return m[2] if len(m[2]) == n else m[2][:n]
+        h = page_hashes(prompt, n, salt)
+        self._hmemo[key] = (prompt, salt, h)
+        return h
+
+    def forget(self, rid) -> None:
+        """A waiting request left (cancelled): drop its memo entries."""
+        self._wmemo.pop(rid, None)
+        self._hmemo.pop(rid, None)
+
+    def host_lookup(self, prompt, salt, limit: int, key=None) -> list[tuple[int, int, HostEntry]]:
         """Usable host-tier reuses of `prompt` (its reuse point r = the entry's valid, r < LCP and r <= limit) ->
         [(r, g, host entry)], deepest first (then lower group, older entry)."""
         if not self.host_bytes or len(prompt) < ROOT_BLOCK or limit < self.align:
@@ -463,7 +496,7 @@ class PrefixCache:
             if not cands:
                 continue
             if hashes is None:
-                hashes = page_hashes(prompt, min(len(prompt), limit + 1) // PAGE, salt)
+                hashes = self._hashes(prompt, salt, min(len(prompt), limit + 1) // PAGE, key)
             depth = {}
             for i, ph in enumerate(hashes):
                 ids = self.hindex[g].get(ph)
@@ -508,7 +541,7 @@ class PrefixCache:
         return Decision("host", g, e, r, ops, None)
 
     # ------------------------------------------------------------------ lookup
-    def lookup(self, prompt, salt, limit: int) -> list[tuple[int, int, Entry]]:
+    def lookup(self, prompt, salt, limit: int, key=None) -> list[tuple[int, int, Entry]]:
         """Every usable reuse of `prompt` (snapshot positions r with r < LCP and r <= limit, r > 0) -> [(r, g, entry)],
         best first (deepest r; then idle before live; then lower group, older entry)."""
         if len(prompt) < ROOT_BLOCK or limit < self.align:
@@ -521,7 +554,7 @@ class PrefixCache:
             if not cands:
                 continue
             if hashes is None:
-                hashes = page_hashes(prompt, min(len(prompt), limit + 1) // PAGE, salt)
+                hashes = self._hashes(prompt, salt, min(len(prompt), limit + 1) // PAGE, key)
             depth = {}  # eid -> full pages known equal
             for i, h in enumerate(hashes):
                 ids = self.index[g].get(h)
@@ -547,8 +580,34 @@ class PrefixCache:
         restore op's KDA slot (`Decision.ops`: ("restore", snap_slot, None))."""
         self.tick += 1
         self.stats["lookups"] += 1
-        hits = self.lookup(prompt, salt, pre - 1)
-        hh = self.host_lookup(prompt, salt, pre - 1)
+        if not self.memo:
+            return self._admit(rid, prompt, salt, pre, need, ok, None)
+        mask = tuple(bool(ok(g)) for g in range(self.dp))
+        m = self._wmemo.get(rid)
+        if (m is not None and m[0] == self.version and m[1] is prompt and m[2] == salt and m[3] == pre
+                and m[4] == need and m[5] == mask):
+            if m[6] is not None:  # (as _decide: a wait with no room anywhere is not counted in "waits")
+                self.stats["waits"] += 1
+            self.stats["waits_memo"] += 1
+            return Decision("wait", m[6])
+        d = self._admit(rid, prompt, salt, pre, need, ok, rid)
+        if d.kind == "wait":
+            self._wmemo[rid] = (self.version, prompt, salt, pre, need, mask, d.group)
+        else:
+            self.forget(rid)
+        return d
+
+    def _admit(self, rid, prompt, salt, pre: int, need: int, ok, key) -> Decision:
+        """admit's decision (key: the request's page-hash memo key, None without the memo). Every outcome but a wait
+        changes the cache's state, so it bumps `version`; a wait changes nothing (the planning helpers are pure)."""
+        d = self._decide(rid, prompt, salt, pre, need, ok, key)
+        if d.kind != "wait":
+            self.version += 1
+        return d
+
+    def _decide(self, rid, prompt, salt, pre: int, need: int, ok, key) -> Decision:
+        hits = self.lookup(prompt, salt, pre - 1, key)
+        hh = self.host_lookup(prompt, salt, pre - 1, key)
         if hh and hh[0][0] >= (hits[0][0] if hits else 0) + HOST_GAIN:
             d = self._place_host(rid, prompt, salt, need, hh[0][2], ok)
             if d is not None:
@@ -737,6 +796,7 @@ class PrefixCache:
         """The request owning e reached position pos (its safe point): a snapshot slot for its KDA state (None when every
         slot is pinned: no snapshot, the entry stays unindexed at pos)."""
         assert e.owner is not None and pos % self.align == 0 and pos > 0, (e.eid, e.owner, pos)
+        self.version += 1
         if pos in e.snaps:
             return None
         idx = self._alloc_snap(e.group, e)
@@ -752,6 +812,7 @@ class PrefixCache:
         """The request owning e finished or was cancelled: e becomes idle (its pages past the reusable prefix return to
         the arena), or is dropped when it holds no snapshot."""
         e.owner = None
+        self.version += 1
         self.tick += 1
         e.used = self.tick
         if not e.snaps:

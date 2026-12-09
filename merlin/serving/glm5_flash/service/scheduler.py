@@ -287,7 +287,8 @@ class ReplicaScheduler:
                                      gran=self.gran, host_bytes=int(prefix.get("host_bytes", 0)),
                                      page_bytes=int(prefix.get("page_bytes", 0)),
                                      snap_bytes=int(prefix.get("snap_bytes", 0)),
-                                     xmove=bool(prefix.get("xmove", False)))  # (issue 19: sim-only)
+                                     xmove=bool(prefix.get("xmove", False)),  # (issue 19: sim-only)
+                                     memo=bool(prefix.get("memo", False)))  # (issue 14: GLM_ADMIT_MEMO=1)
             self.space = self.cache.free  # (the cache owns the free lists)
             self.take_snapshots = bool(prefix.get("snapshots", True))
         self.syn = None
@@ -352,6 +353,8 @@ class ReplicaScheduler:
         s.done = True
         if s.group < 0:
             self.waiting.remove(s)
+            if self.cache is not None:
+                self.cache.forget(rid)
         else:
             self.groups[s.group].remove(s)
             self.free[s.group].append(s.slot)
