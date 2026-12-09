@@ -186,7 +186,7 @@ def test_v2_take_interleave_bitwise_and_one_batch_each(fp8, monkeypatch):
     assert "w0" not in slab._arenas["l"].slot and not any(f"h{i}" in slab._arenas["g"].slot for i in range(K))
 
 
-def test_v2_deferred_release_never_frees_a_pending_fill(monkeypatch):
+def test_v3_reused_hid_after_hfree_stays_one_window_and_reads_back_bitwise(monkeypatch):
     from merlin.serving.ergo.neuron.engine import neuron_ops as NO
 
     lst = [("spill", "g", 1, "h"), ("spill", "g", 2, "x")]
@@ -197,14 +197,42 @@ def test_v2_deferred_release_never_frees_a_pending_fill(monkeypatch):
     ref.run_ops(ops2)
     monkeypatch.setattr(NO, "KV_SLAB", True)
     slab.run_ops(lst)
-    ev = []
-    of, orl = slab._slab_flush, slab._slab_release
-    monkeypatch.setattr(slab, "_slab_flush", lambda kind, pool, run: (ev.append((kind, [r for r in run])), of(kind, pool, run)))
-    monkeypatch.setattr(slab, "_slab_release", lambda hid: (ev.append(("release", hid)), orl(hid)))
+    calls = []
+    of = slab._slab_flush
+    monkeypatch.setattr(slab, "_slab_flush", lambda kind, pool, run: (calls.append((kind, len(run))), of(kind, pool, run)))
     slab.run_ops(ops2)
-    assert ev[0] == ("fill", [("h", 5)]) and ev[1] == ("release", "h")
-    assert ev[2] == ("spill", [(6, "h")]) and ev[3] == ("fill", [("x", 7)]) and ev[4] == ("release", "x")
+    assert calls == [("spill", 1), ("fill", 2)]  # one window: the reused hid forces no flush
     _compare(ref, slab)
+
+
+def test_v3_window_reorder_equals_sequential_on_random_streams(monkeypatch):
+    import random
+
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+
+    for seed in range(12):
+        rng = random.Random(seed)
+        stream, live = [], {}
+        for _ in range(160):
+            r = rng.random()
+            if r < .4 or not live:
+                hid = rng.choice([f"h{rng.randrange(14)}"])
+                stream.append(("spill", "g", rng.randrange(30), hid))
+                live[hid] = 1
+            elif r < .75:
+                hid = rng.choice(sorted(live))
+                stream.append(("fill", "g", hid, rng.randrange(30)))
+            else:
+                hid = rng.choice(sorted(live))
+                stream.append(("hfree", hid))
+                del live[hid]
+        ref, slab = _ops(seed % 2 == 0), _ops(seed % 2 == 0)
+        monkeypatch.setattr(NO, "KV_SLAB", False)
+        ref.run_ops(list(stream))
+        monkeypatch.setattr(NO, "KV_SLAB", True)
+        monkeypatch.setattr(NO, "KV_BATCH_PAGES", (4, 8))
+        slab.run_ops(list(stream))
+        _compare(ref, slab)
 
 
 def test_v2_spill_of_a_pending_fill_target_flushes(monkeypatch):
