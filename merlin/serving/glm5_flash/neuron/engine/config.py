@@ -65,6 +65,10 @@ class EngineConfig:
     # kda_snaps + 1 entries (entry 0 = scratch) beside its request pools (whose shapes do not change); `Engine.run_ops`
     # copies a request slot's state into an entry (snapshot) or back (restore), and copies arena pages between extents.
     kda_snaps: int = 0
+    # Issue 20 (opt-in, GLM_KDA_MIDSNAP=1): a snapshot inside a prefill chunk without splitting it. The chunk's KDA
+    # kernel also emits the state at the snapshot position (`kda_prefill_nki.kda_prefill_tkg2_bd_snap`) into a staging
+    # row (`kda_stage`, one extra row of every KDA pool); the scheduler's ("snap", kda_stage, idx) op copies it out.
+    kda_midsnap: bool = False
     # AgentX stage 1b: small prefill row buckets (ascending; each < max(prefill_buckets)) for a step whose longest chunk
     # fits one: a short follow-up turn's suffix or a prompt's tail no longer pays a padded 2048-row step. Used only when
     # the step's context bucket is >= small_from_ctx (below it the full chunk is cheap); warmed at every such bucket.
@@ -102,6 +106,11 @@ class EngineConfig:
     def kda_slots(self) -> int:
         """KDA pool slots: `slots` without MTP; with it + (kda_ring - 1) spec_slots (see `kslot`)."""
         return self.slots + (self.kda_ring - 1) * self.spec_slots
+
+    @property
+    def kda_stage(self) -> int:
+        """Issue 20: the KDA pools' staging row of a mid-chunk snapshot (the row after the kda_slots slots)."""
+        return self.kda_slots
 
     def kslot(self, slot: int, j: int) -> int:
         """KDA slot j (0 .. kda_ring - 1) of request slot `slot` (scratch 0 -> 0): j 0 is the slot itself (the prefill

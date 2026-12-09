@@ -146,6 +146,10 @@ class StubEngine:
         for i, t in enumerate(it.ids):
             self._write(g, base, it.start + i, t)
         self.kstate[(g, it.slot)] = tuple(p[:it.start + len(it.ids)])
+        if getattr(self.ecfg, "kda_midsnap", False):  # issue 20: the staging row (written by every chunk; 0: none)
+            m = int(getattr(it, "snap", 0) or 0)
+            assert 0 <= m < len(it.ids) and m % 64 == 0, ("mid-chunk snapshot offset", g, it.slot, m, len(it.ids))
+            self.kstate[(g, self.ecfg.kda_stage)] = tuple(p[:it.start + m]) if m else "dirty"
 
     def prefill_launch(self, items) -> _Handle:
         assert len(items) == self.dp

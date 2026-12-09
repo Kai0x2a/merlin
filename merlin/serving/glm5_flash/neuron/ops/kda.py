@@ -339,6 +339,10 @@ def _make_prefill_kernel(name: str = PREFILL_KERNEL):
 
 
 _PREFILL_K = _make_prefill_kernel()
+# Issue 20: impl "nki"'s kernel with the mid-chunk snapshot output (`kda_prefill(..., snap=)`; device, one LNC2 core,
+# T 2048: bitwise kda_prefill_tkg2_bd's z / state, the snapshot bitwise a split step's state, 1221.5 vs 1213.2 us)
+PREFILL_SNAP_KERNEL = "kda_prefill_tkg2_bd_snap"
+_PREFILL_K_SNAP = _make_prefill_kernel(PREFILL_SNAP_KERNEL)
 
 
 def _make_front_kernel(name: str):
@@ -683,20 +687,45 @@ def _in_conv_nki(x, w, conv, nv, impl: str = "nki_f"):
     return yin, y, new_conv.to(conv.dtype)
 
 
-def _prefill_block_nki(x, w, conv, ssm, nv, bars, kernel=None, front=None):
+def _prefill_block_nki(x, w, conv, ssm, nv, bars, kernel=None, front=None, snap=None):
     """One token block of `kda_prefill` impl "nki": the torch front (`_in_conv`; `front`: plan 22's NKI front,
     `_in_conv_nki`), the NKI kernel from the conv output to the o_proj input (rows padded to a multiple of 64 for the
     kernel; padded rows are invalid: g = beta = 0) and the o_proj GEMM (its product kept fp32, round 13). Same contract
-    as `_prefill_block`."""
+    as `_prefill_block`; snap (issue 20, int64 [1]): also the (conv, ssm) state after the block's first `snap` tokens
+    (a positive multiple of 64 up to the block's rows; else zeros) -> (out, new_conv, S, (conv_snap, S_snap))."""
     T = x.shape[0]
     yin, y, new_conv = _in_conv_nki(x, w, conv, nv, front) if front else _in_conv(x, w, conv, nv, bars)
+    if snap is not None:
+        conv_m = _conv_state_at(yin, w, conv, snap)
     Tp = (T + CHUNK - 1) // CHUNK * CHUNK
     if Tp != T:
         y = torch.cat([y, y.new_zeros(Tp - T, y.shape[1])], 0)
         yin = torch.cat([yin, yin.new_zeros(Tp - T, yin.shape[1])], 0)
-    z, S = (kernel or _prefill_kernel)(*prefill_kernel_args(y, yin, w, ssm, nv))
+    args = prefill_kernel_args(y, yin, w, ssm, nv)
+    if snap is None:
+        z, S = (kernel or _prefill_kernel)(*args)
+    else:
+        if kernel is not None or _PREFILL_OVERRIDE is not None or _PREFILL_K_SNAP is None:
+            raise ValueError("kda_prefill(snap=) runs impl 'nki''s kernel (kda_prefill_tkg2_bd_snap) only")
+        chunk = snap.to(torch.float32).reshape(1, 1) / CHUNK - 1  # the 64-token chunk the snapshot ends (exact)
+        z, S, S_m = _PREFILL_K_SNAP[PREFILL_PROGS](*args, chunk.expand(128, 1).contiguous())
     out = F.linear(z[:T], w["o_proj"]).float()  # round 13: the fp32 o_proj partial (kept fp32 at the source)
-    return out, new_conv, S
+    if snap is None:
+        return out, new_conv, S
+    return out, new_conv, S, (conv_m, S_m)
+
+
+def _conv_state_at(yin, w, conv, s):
+    """Issue 20: the conv state after a block's first s tokens (s int64 [1], 3 <= s <= rows): the raw q | k | v inputs
+    of rows s - 3 .. s - 1 (as `_in_state`'s one-hot gather with nv = s: exact copies); zeros outside [1, rows]."""
+    T = yin.shape[0]
+    qkv = yin[:, :w["conv"].shape[1]]
+    full = torch.cat([conv.to(qkv.dtype), qkv], 0)  # [3 + T, 3C] bf16
+    pos = torch.arange(T + KCONV - 1, device=yin.device, dtype=torch.int64)
+    want = torch.arange(KCONV - 1, device=yin.device, dtype=torch.int64)[:, None] + s.reshape(1, 1)
+    ok = ((s >= 1) & (s <= T)).to(full.dtype)
+    sel = (pos[None, :] == want).to(full.dtype) * ok
+    return (sel @ full).to(conv.dtype)
 
 
 def _in_state(x, w, conv, nv, bars):
@@ -727,7 +756,7 @@ def _prefill_block_nki3(x, w, conv, ssm, nv, bars, kernel):
     return out, new_conv, S
 
 
-def kda_prefill(x, w, conv, ssm, n_valid, barrier=True, impl=PREFILL_IMPL):
+def kda_prefill(x, w, conv, ssm, n_valid, barrier=True, impl=PREFILL_IMPL, snap=None):
     """Whole KDA block for one sequence chunk on one TP rank (see module docstring for shapes).
 
     impl "nki" (default): `_prefill_block_nki` per token block (torch in-projection / conv / one-hot conv state /
@@ -737,7 +766,13 @@ def kda_prefill(x, w, conv, ssm, n_valid, barrier=True, impl=PREFILL_IMPL):
     NKI fusion barriers: "in" (after the in-projection), "conv" (after conv + SiLU), "core" (chunk-core inputs and
     output), "split" (between the core's intra-chunk phase and its state loop). Layout/structure: "hm" head-major core
     I/O; "onehot" conv state by a one-hot matmul instead of an index gather; "blk" the whole pipeline in unrolled
-    token blocks of BLOCK_HT // Hl rows (state handed from block to block through barriers)."""
+    token blocks of BLOCK_HT // Hl rows (state handed from block to block through barriers).
+
+    snap (issue 20, opt-in; int tensor, 1 element): also return the (conv, ssm) state after the first `snap` tokens
+    (a positive multiple of 64 below T; 0: none, zeros) as a 4th output, without splitting the chunk: impl "nki" and
+    the NKI-front impls only (their core kernel's `_snap` form). Bitwise the state a chunk ending there leaves."""
+    if snap is not None and impl != "nki" and impl not in FRONT_KERNELS:
+        raise ValueError(f"kda_prefill(snap=) needs impl 'nki' or an NKI-front impl, not {impl!r}")
     if impl == "nki":
         if barrier is not True:
             raise ValueError("kda_prefill impl 'nki' has a fixed barrier policy (NKI_BARRIERS); use impl='torch'")
@@ -747,8 +782,8 @@ def kda_prefill(x, w, conv, ssm, n_valid, barrier=True, impl=PREFILL_IMPL):
             raise ValueError(f"kda_prefill impl {impl!r} has a fixed barrier policy; use impl='torch'")
         bars = FRONT_BARRIERS
 
-        def block(x, w, conv, ssm, nv, bars):
-            return _prefill_block_nki(x, w, conv, ssm, nv, bars, front=impl)
+        def block(x, w, conv, ssm, nv, bars, snap=None):
+            return _prefill_block_nki(x, w, conv, ssm, nv, bars, front=impl, snap=snap)
     elif impl in PREFILL_KERNEL_NAMES:
         if barrier is not True:
             raise ValueError(f"kda_prefill impl {impl!r} has a fixed barrier policy; use impl='torch'")
@@ -768,18 +803,30 @@ def kda_prefill(x, w, conv, ssm, n_valid, barrier=True, impl=PREFILL_IMPL):
     Hl = ssm.shape[0]
     nv = n_valid.reshape(1).to(torch.int64)
     tb = max(CHUNK, BLOCK_HT // Hl // CHUNK * CHUNK) if "blk" in bars else T
+    if snap is not None:
+        snap = snap.reshape(1).to(torch.int64)
     if tb >= T:
-        out, new_conv, S = block(x, w, conv, ssm, nv, bars)
-        return out, new_conv.contiguous(), S.contiguous()
+        if snap is None:
+            out, new_conv, S = block(x, w, conv, ssm, nv, bars)
+            return out, new_conv.contiguous(), S.contiguous()
+        out, new_conv, S, (cm, sm) = block(x, w, conv, ssm, nv, bars, snap=snap)
+        return out, new_conv.contiguous(), S.contiguous(), (cm.contiguous(), sm.contiguous())
     outs, c, S = [], conv, ssm
+    cm = sm = None
     for t0 in range(0, T, tb):
         t1 = min(T, t0 + tb)
         nvb = torch.clamp(nv - t0, 0, t1 - t0)
-        o, c, S = block(x[t0:t1], w, c, S, nvb, bars)
+        if snap is None:
+            o, c, S = block(x[t0:t1], w, c, S, nvb, bars)
+        else:  # the block holding the snapshot emits it (the others emit zeros, as out of their range)
+            o, c, S, (cb, sb) = block(x[t0:t1], w, c, S, nvb, bars, snap=snap - t0)
+            cm, sm = (cb, sb) if cm is None else (torch.where(snap > t0, cb, cm), torch.where(snap > t0, sb, sm))
         outs.append(o)
         if t1 < T:
             c, S = fusion_barrier(c.contiguous()), fusion_barrier(S.contiguous())
-    return torch.cat(outs, 0), c.contiguous(), S.contiguous()
+    if snap is None:
+        return torch.cat(outs, 0), c.contiguous(), S.contiguous()
+    return torch.cat(outs, 0), c.contiguous(), S.contiguous(), (cm.contiguous(), sm.contiguous())
 
 
 def kda_prefill_reference(x, w, conv, ssm, n_valid):

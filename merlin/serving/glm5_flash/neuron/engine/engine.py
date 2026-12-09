@@ -217,7 +217,9 @@ def _rs(x, scope):
 # returns the layer's new streams (`mhc.hc_post_cf`).
 
 
-def _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps):
+def _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps, mid=None):
+    """mid (issue 20, EngineConfig.kda_midsnap): (stage row int32 [1], the snapshot's offset in the chunk int32 0-d,
+    0: none): the state after that many tokens goes to the pools' staging row (zeros when 0)."""
     from ..ops import kda
 
     hn, cf = mhc.hc_pre_norm(streams, w["hc"]["attn"], w["hc"]["in_norm"], eps, mix_dtype=mix)
@@ -225,10 +227,26 @@ def _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix
     keep = (start > 0).to(torch.float32)  # a request's first chunk starts from zero state
     conv = conv_pool[slot][0] * keep.to(conv_pool.dtype)  # slot: int32 [1] (a 0-d index forces .item())
     ssm = ssm_pool[slot][0] * keep
-    part, conv2, ssm2 = kda.kda_prefill(h, w["attn"], conv, ssm, n_valid)
+    if mid is None:
+        part, conv2, ssm2 = kda.kda_prefill(h, w["attn"], conv, ssm, n_valid)
+    else:
+        part, conv2, ssm2, (convm, ssmm) = kda.kda_prefill(h, w["attn"], conv, ssm, n_valid, snap=mid[1])
+        conv_pool[mid[0]] = convm.unsqueeze(0)
+        ssm_pool[mid[0]] = ssmm.unsqueeze(0)
     conv_pool[slot] = conv2.unsqueeze(0)
     ssm_pool[slot] = ssm2.unsqueeze(0)
     return _rs(part, "tp"), cf
+
+
+def _opt(mid) -> tuple:
+    """Issue 20: `mid` as a trailing argument only when set (the plain call otherwise)."""
+    return () if mid is None else (mid,)
+
+
+def _mid(meta) -> tuple:
+    """Issue 20: the KDA prefill regions' trailing `mid` argument when EngineConfig.kda_midsnap is on (else none, so
+    the regions are traced exactly as without it)."""
+    return (meta["mid"],) if "mid" in meta else ()
 
 
 def _pad_rows(part, B: int):
@@ -409,9 +427,9 @@ def _ffn_core(hn, w, impl, own_route=False, keep_own=None, keep_all=None, part="
     return _rs(part, "world")
 
 
-def r_attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps):
+def r_attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps, mid=None):
     """Prefill split (plan 3): the KDA attention block alone -> (y fp32 [rows, 4096], cf = (post, comb))."""
-    return _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps)
+    return _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps, *_opt(mid))
 
 
 def r_attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows=None, base=None):
@@ -431,16 +449,17 @@ def _ffn_pre(streams, y, cf, w, mix, eps):
     return mhc.hc_post_pre_norm(y, streams, cf, w["hc"]["ffn"], w["hc"]["post_norm"], eps, mix_dtype=mix)
 
 
-def r_attn_kda_prefill_mhc(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps):
+def r_attn_kda_prefill_mhc(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps, mid=None):
     """Plan 27, first layer: the KDA attention block + the FFN block's leading mHC -> (s2, hn, cf2)."""
-    y, cf = _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps)
+    y, cf = _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps, *_opt(mid))
     return _ffn_pre(streams, y, cf, w, mix, eps)
 
 
-def r_attn_kda_prefill_mhc2(y_prev, s_prev, cf_prev, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps):
+def r_attn_kda_prefill_mhc2(y_prev, s_prev, cf_prev, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps,
+                            mid=None):
     """Plan 27: the previous layer's FFN hc_post, then `r_attn_kda_prefill_mhc` on its streams -> (s2, hn, cf2)."""
     streams = mhc.hc_post_cf(y_prev, s_prev, cf_prev)
-    y, cf = _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps)
+    y, cf = _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps, *_opt(mid))
     return _ffn_pre(streams, y, cf, w, mix, eps)
 
 
@@ -471,8 +490,9 @@ def r_hc_post(y, streams, cf):
     return mhc.hc_post_cf(y, streams, cf)
 
 
-def r_layer_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps, impl, keep_all=None):
-    y, cf = _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps)
+def r_layer_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps, impl, keep_all=None,
+                        mid=None):
+    y, cf = _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps, *_opt(mid))
     return _ffn(streams, y, cf, w, mix, eps, impl, keep_all=keep_all)
 
 
@@ -598,6 +618,7 @@ class PrefillItem:
     ids: list[int]  # chunk tokens (<= T)
     nxt: int = 0  # gpu-mtp plan 4 stage 3c: the prompt token after the chunk (0 unknown; the MTP fill's last row)
     base: int = 0  # AgentX stage 0: the request's arena offset (EngineConfig.arena_tokens; ignored without an arena)
+    snap: int = 0  # issue 20 (EngineConfig.kda_midsnap): a KDA snapshot after this many of the chunk's tokens (0: none)
 
 
 @dataclass
@@ -691,6 +712,7 @@ class Engine:
         self.conv, self.ssm, self.lat, self.ik, self.ig, self.pk = {}, {}, {}, {}, {}, {}
         self.sconv, self.sssm = {}, {}  # AgentX stage 1: KDA snapshot pools (EngineConfig.kda_snaps + 1 entries)
         NS = e.kda_snaps + 1 if e.kda_snaps else 0
+        KS = 1 if getattr(e, "kda_midsnap", False) else 0  # issue 20: the mid-chunk snapshot's staging row (kda_stage)
         for L in self.layers:
             if c.is_dsa(L) and e.arena_tokens:  # AgentX stage 0: the token arena (ik / ig: the slots' rings)
                 ar = dsa.new_arena(e.arena_tokens, S, self.dev)
@@ -700,8 +722,8 @@ class Engine:
                 self.lat[L], self.ik[L], self.ig[L] = z(c.kv_lora_rank), z(c.idx_head_dim), z(c.idx_head_dim)
                 self.pk[L] = dsa.new_pk(S, e.cmax, self.dev)  # pooled indexer keys [S, Cmax/4, 128] fp32 (round 3)
             else:
-                self.conv[L] = torch.zeros(SK, c.kda_conv - 1, 3 * Hl * c.kda_head_dim, dtype=torch.bfloat16, device=self.dev)
-                self.ssm[L] = torch.zeros(SK, Hl, c.kda_head_dim, c.kda_head_dim, dtype=torch.float32, device=self.dev)
+                self.conv[L] = torch.zeros(SK + KS, c.kda_conv - 1, 3 * Hl * c.kda_head_dim, dtype=torch.bfloat16, device=self.dev)
+                self.ssm[L] = torch.zeros(SK + KS, Hl, c.kda_head_dim, c.kda_head_dim, dtype=torch.float32, device=self.dev)
                 if NS:
                     self.sconv[L] = torch.zeros(NS, *self.conv[L].shape[1:], dtype=torch.bfloat16, device=self.dev)
                     self.sssm[L] = torch.zeros(NS, *self.ssm[L].shape[1:], dtype=torch.float32, device=self.dev)
@@ -800,7 +822,7 @@ class Engine:
                 else:
                     y, cf = self._compiled("kda_prefill_attn", r_attn_kda_prefill)(
                         streams, w, self.conv[L], self.ssm[L], meta["slot0"], meta["start0"], meta["n0"], e.mix_dtype,
-                        eps)
+                        eps, *_mid(meta))
                 self._throttle(pend, y)
                 streams = self._compiled("ffn", r_ffn)(streams, y, cf, w, e.mix_dtype, eps, e.ffn_impl,
                                                        PREFILL_OWNER_ROUTING, _keep(meta, "keep_own", w))
@@ -813,7 +835,7 @@ class Engine:
             elif mode == "prefill":
                 f = self._compiled("kda_prefill", r_layer_kda_prefill)
                 streams = f(streams, w, self.conv[L], self.ssm[L], meta["slot0"], meta["start0"], meta["n0"],
-                            e.mix_dtype, eps, e.ffn_impl, _keep(meta, "keep_all", w))
+                            e.mix_dtype, eps, e.ffn_impl, _keep(meta, "keep_all", w), *_mid(meta))
             else:
                 f = self._compiled("kda_decode", r_layer_kda_decode)
                 streams = f(streams, w, self.conv[L], self.ssm[L], meta["slots"], e.mix_dtype, eps, e.ffn_impl,
@@ -886,7 +908,8 @@ class Engine:
                 else:
                     s2, hn, cf2 = self._compiled("dsa_attn_mhc2", r_attn_dsa_mhc2)(*prev, *dsa_args)
             else:
-                kda_args = (w, self.conv[L], self.ssm[L], meta["slot0"], meta["start0"], meta["n0"], e.mix_dtype, eps)
+                kda_args = (w, self.conv[L], self.ssm[L], meta["slot0"], meta["start0"], meta["n0"], e.mix_dtype, eps,
+                            *_mid(meta))
                 if prev is None:
                     s2, hn, cf2 = self._compiled("kda_prefill_attn_mhc", r_attn_kda_prefill_mhc)(streams, *kda_args)
                 else:
@@ -927,9 +950,13 @@ class Engine:
         else:
             mine_ids, slot, start, n = list(mine.ids) + [0] * (T - len(mine.ids)), mine.slot, mine.start, len(mine.ids)
             base = int(getattr(mine, "base", 0) or 0)
+        msnap = int(getattr(mine, "snap", 0) or 0) if mine is not None else 0
+        assert not msnap or e.kda_midsnap, "a mid-chunk KDA snapshot needs EngineConfig.kda_midsnap"
         ids = self._i32(mine_ids)
         meta = {"slots": self._i32([slot]), "start": self._i32([start]), "n_valid": self._i32([n]), "B": 1, "T": T,
                 "C": Cb, "slot0": self._i32([slot]), "start0": self._i32(start), "n0": self._i32(n)}
+        if getattr(e, "kda_midsnap", False):  # issue 20: every chunk writes the staging row (zeros: no snapshot)
+            meta["mid"] = (self._i32([e.kda_stage]), self._i32(msnap))
         if e.arena_tokens:  # AgentX stage 0: the chunk's request in the token arena (a chunk starts at a multiple of 4)
             assert start % 4 == 0 and base % (2048 * self.cp) == 0, (start, base, self.cp)
             meta["base"] = self._i32([self.abase(base)])

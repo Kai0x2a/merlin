@@ -138,6 +138,9 @@ class Profile:
     # overrides them ("256,512"; "" / "0": none)
     small_prefill: tuple[int, ...] = ()
     small_from_ctx: int = 32768
+    # Issue 20 (opt-in): KDA snapshots inside a prefill chunk (EngineConfig.kda_midsnap; GLM_KDA_MIDSNAP=1 / 0
+    # overrides): the snapshot alignment then defaults to 64 (GLM_SNAP_ALIGN still overrides) and no chunk is split
+    kda_midsnap: bool = False
     # glm-agentx-uc-c32 plan 2: the prefix cache's host-DRAM tier, GiB per rank (0: off; GLM_HOST_TIER_GB overrides)
     host_tier_gb: float = 0.0
     # glm-agentx-c22 plan 5: cross-group prefill coalescing (G, H) of a continuous profile (scheduler.py): while a
@@ -447,6 +450,15 @@ def kda_snaps(prof: Profile | None = None) -> int:
 SNAP_ALIGN_DEFAULT = 2048
 
 
+def kda_midsnap(prof: Profile | None = None) -> bool:
+    """Issue 20: mid-chunk KDA snapshots (opt-in): GLM_KDA_MIDSNAP, else the profile's kda_midsnap; only with
+    prefix reuse (kda_snaps)."""
+    prof = prof or profile()
+    if not kda_snaps(prof):
+        return False
+    return os.environ.get("GLM_KDA_MIDSNAP", "1" if prof.kda_midsnap else "0") == "1"
+
+
 def prefix_config(ecfg, prof: Profile | None = None) -> dict | None:
     """The scheduler's prefix-reuse settings (None: off). GLM_PREFIX_COPY=0: no page copies (in-place reuse only);
     GLM_SNAP_ALIGN: snapshot positions' alignment (SNAP_ALIGN_DEFAULT 2048: every prefill chunk on the 2048 grid; 64,
@@ -456,7 +468,8 @@ def prefix_config(ecfg, prof: Profile | None = None) -> dict | None:
         return None
     return {"snaps": n, "copy": os.environ.get("GLM_PREFIX_COPY", "1") != "0",
             "snapshots": os.environ.get("GLM_NO_SNAPSHOT", "") != "1",  # (diagnostics: no snapshot is ever taken)
-            "align": int(os.environ.get("GLM_SNAP_ALIGN", str(SNAP_ALIGN_DEFAULT))),
+            "align": int(os.environ.get("GLM_SNAP_ALIGN", str(64 if getattr(ecfg, "kda_midsnap", False)
+                                                                  else SNAP_ALIGN_DEFAULT))),
             "host_bytes": host_tier_bytes(prof)}
 
 
@@ -496,7 +509,7 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
                         spec_context_buckets=prof.spec_context_buckets or SPEC_CONTEXT_BUCKETS,
                         arena_tokens=prof.arena_tokens,
                         arena_cp=prof.arena_cp if prof.arena_tokens else 1,  # the profile's stripe width
-                        kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
+                        kda_snaps=kda_snaps(prof), kda_midsnap=kda_midsnap(prof), small_prefill=small_prefill(prof),
                         small_from_ctx=prof.small_from_ctx)
 
 

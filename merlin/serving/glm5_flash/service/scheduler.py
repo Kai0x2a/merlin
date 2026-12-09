@@ -114,6 +114,7 @@ class PrefillChunk(NamedTuple):  # duck-types engine.PrefillItem
     ids: list
     nxt: int = 0  # gpu-mtp plan 4 stage 3c: the prompt token after the chunk (the MTP fill's last row; 0 if none)
     base: int = 0  # AgentX stage 0: the request's arena offset (0 without an arena)
+    snap: int = 0  # issue 20 (EngineConfig.kda_midsnap): the snapshot's offset inside the chunk (0: none)
 
 
 class DecodeRow(NamedTuple):  # duck-types engine.DecodeRow
@@ -291,6 +292,7 @@ class ReplicaScheduler:
                                      memo=bool(prefix.get("memo", True)))  # (issue 14: default on)
             self.space = self.cache.free  # (the cache owns the free lists)
             self.take_snapshots = bool(prefix.get("snapshots", True))
+        self.midsnap = self.cache is not None and bool(getattr(ecfg, "kda_midsnap", False))  # issue 20 (opt-in)
         self.syn = None
         if spec is not None:
             self.k = int(getattr(ecfg, "mtp_k", 0))
@@ -428,11 +430,13 @@ class ReplicaScheduler:
         for g, o in enumerate(self.cache.take_ops()):
             self.ops[g] += o
 
-    def _snapshot(self, s: Seq) -> None:
-        idx = self.cache.snapshot(s.entry, s.pos)
+    def _snapshot(self, s: Seq, pos: int | None = None, src: int | None = None) -> None:
+        """Snapshot request s's KDA state at `pos` (default: its position) from KDA row `src` (default: its slot;
+        issue 20's mid-chunk snapshot: the staging row)."""
+        idx = self.cache.snapshot(s.entry, s.pos if pos is None else pos)
         self._cache_ops()  # (the spill of an entry whose snapshot slot is reused: before the snap op)
         if idx is not None:
-            self.ops[s.group].append(("snap", self.e.kslot(s.slot, 0), idx))
+            self.ops[s.group].append(("snap", self.e.kslot(s.slot, 0) if src is None else src, idx))
 
     # ------------------------------------------------------------------ AgentX stage 0: the token arena
     def _need(self, s: Seq) -> int:
@@ -611,11 +615,15 @@ class ReplicaScheduler:
                     continue
                 s = pre[g][self.rr[g] % len(pre[g])]
                 n = min(step, s.pre - s.pos)
-                if s.pos < s.snap_at < s.pos + n:  # AgentX stage 1: a chunk ends at the snapshot position
-                    n = s.snap_at - s.pos
+                mid = 0
+                if s.pos < s.snap_at < s.pos + n:
+                    if self.midsnap:  # issue 20: the chunk's kernel emits the state at the snapshot position
+                        mid = s.snap_at - s.pos
+                    else:  # AgentX stage 1: a chunk ends at the snapshot position
+                        n = s.snap_at - s.pos
                 seqs.append(s)
                 nxt = s.prompt[s.pos + n] if s.pos + n < len(s.prompt) else 0
-                items.append(PrefillChunk(s.slot, s.pos, s.prompt[s.pos:s.pos + n], nxt, s.base))
+                items.append(PrefillChunk(s.slot, s.pos, s.prompt[s.pos:s.pos + n], nxt, s.base, mid))
             act = [it for it in items if it is not None]
             plan = Plan("prefill", seqs, items, ("prefill",) + self.e.prefill_shape([(it.start, len(it.ids)) for it in act]))
         elif self.n_admitted() and self.spec is not None:
@@ -834,6 +842,8 @@ class ReplicaScheduler:
                 self.rr[g] += 1
                 s.held = 0  # (plan 5: its next chunk, if any, becomes ready now)
                 s.pos += len(plan.items[g].ids)
+                if plan.items[g].snap and not s.done:  # issue 20: the state at snap_at sits in the staging row
+                    self._snapshot(s, s.snap_at, self.e.kda_stage)
                 if self.cache is not None and s.snap_at and s.pos == s.snap_at and not s.done:
                     self._snapshot(s)
                 if s.pos == s.pre:

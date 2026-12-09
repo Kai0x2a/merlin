@@ -460,6 +460,15 @@ def kda_prefill_tkg2_bd(y, yin, f_b, g_b, aux, ssm):
     return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, vec_scale=True, bd_inv=True)
 
 
+def kda_prefill_tkg2_bd_snap(y, yin, f_b, g_b, aux, ssm, snapc):
+    """Issue 20 (prototype): `kda_prefill_tkg2_bd` plus the state after chunk `snapc` (a mid-step KDA snapshot at
+    token 64 (snapc + 1), without splitting the prefill step). snapc [128, 1] fp32: the chunk index, replicated per
+    partition (data, so one NEFF serves every position; < 0 or >= T / 64: none, ssm_snap = 0). Returns
+    (z, ssm_out, ssm_snap [Hl, 128, 128] fp32); z and ssm_out are the plain kernel's (the chunks are unchanged) and
+    ssm_snap is bitwise the ssm_out of a step that ends at that token (one predicated VectorE copy per chunk)."""
+    return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, vec_scale=True, bd_inv=True, snapc=snapc)
+
+
 BD_STACK = "direct"  # issue 18 bd_inv: the pair operands by [I | I] matmuls + masks ("pe") or written in place ("direct")
 BD_ENG = "pool"  # issue 18 bd_inv "direct": the engine of L's in-place copies ("vec", "act", "pool")
 BD_UNSTACK = "direct"  # issue 18 bd_inv: B per head by one [I ; I] matmul per pair ("pe") or read in place ("direct")
@@ -467,7 +476,7 @@ S16_BS = (2, 4, 8)  # issue 18: the Schur rounds whose B (and update) stay insid
 SB16 = 16  # the stacking block
 
 def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, pair_inv=False, vec_scale=False,
-          s16=False, bd_inv=False):
+          s16=False, bd_inv=False, snapc=None):
     """y given: q | k | v from the torch conv (kda_prefill_tkg2); y None: the causal conv + SiLU of yin's q | k | v
     with the incoming conv state `convst` and the channel-major weights `wcm` in-kernel (kda_prefill_tkg3).
 
@@ -517,6 +526,10 @@ def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, 
 
     z = nl.ndarray((T, C), dtype=bf16, buffer=nl.shared_hbm)
     ssm_out = nl.ndarray((Hl, D, D), dtype=f32, buffer=nl.shared_hbm)
+    snap = snapc is not None
+    if snap:
+        kernel_assert(tuple(snapc.shape) == (PMAX, 1), f"kda_prefill_tkg2 snapc {tuple(snapc.shape)}")
+        ssm_snap = nl.ndarray((Hl, D, D), dtype=f32, buffer=nl.shared_hbm)
 
     # ---- constants (built in-kernel), as the retained kernel
     strict, incl, eye, offT = _block_masks(f32, bf16)
@@ -526,6 +539,13 @@ def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, 
     nisa.iota(dst=tix, pattern=[[1, T]], offset=0, channel_multiplier=0)
     vm5 = nl.ndarray((PMAX, T), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=vm5, data=tix, op0=nl.less, operand0=nvc, op1=nl.multiply, operand1=LOWER, engine=vec)
+    if snap:  # issue 20: snq[p, c] = [c == snapc] (uint8), the per-chunk predicate of the snapshot copy
+        scv = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=scv, src=snapc)
+        cix = nl.ndarray((PMAX, NCH), dtype=f32, buffer=nl.sbuf)
+        nisa.iota(dst=cix, pattern=[[1, NCH]], offset=0, channel_multiplier=0)
+        snq = nl.ndarray((PMAX, NCH), dtype=nl.uint8, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=snq, data=cix, op0=nl.equal, operand0=scv, engine=vec)
     pix = nl.ndarray((CH, NCH), dtype=f32, buffer=nl.sbuf)
     nisa.iota(dst=pix, pattern=[[CH, NCH]], offset=0, channel_multiplier=1)
     vtok = nl.ndarray((CH, NCH), dtype=f32, buffer=nl.sbuf)
@@ -647,6 +667,9 @@ def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, 
         S0 = nl.ndarray((D, G, D), dtype=f32, buffer=nl.sbuf)
         nisa.dma_copy(dst=S0, src=ssm.ap(pattern=[[D, D], [D * D, G], [1, D]], offset=h0 * D * D))
         state = {"S": S0}
+        if snap:
+            Ssn = nl.ndarray((D, G, D), dtype=f32, buffer=nl.sbuf)
+            nisa.memset(dst=Ssn, value=0.0)
 
         def prep(c, P):
             """The S-independent work of chunk c into dict P, one yield per stage."""
@@ -1076,6 +1099,10 @@ def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, 
             Sn = nl.ndarray((D, G, D), dtype=f32, buffer=nl.sbuf)
             nisa.tensor_tensor(dst=Sn, data1=sdec, data2=pds, op=nl.add, engine=vec)
             state["S"] = Sn
+            if snap:  # issue 20: Ssn <- Sn where c == snapc (bitwise; the other chunks leave Ssn unchanged); the
+                #          predicate is a zero-stride view of column c of snq
+                pr = snq.ap(pattern=[[NCH, D], [0, G], [0, D]], offset=c)
+                nisa.tensor_copy_predicated(dst=Ssn, src=Sn, predicate=pr)
             yield
             # ---- gated RMSNorm (fp32, o read from PSUM) -> z bf16
             hi = OS  # the partitions of o
@@ -1136,6 +1163,10 @@ def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, 
             preps[c] = None
 
         nisa.dma_copy(dst=ssm_out.ap(pattern=[[D, D], [D * D, G], [1, D]], offset=h0 * D * D), src=state["S"])
+        if snap:
+            nisa.dma_copy(dst=ssm_snap.ap(pattern=[[D, D], [D * D, G], [1, D]], offset=h0 * D * D), src=Ssn)
+    if snap:
+        return z, ssm_out, ssm_snap
     return z, ssm_out
 
 
