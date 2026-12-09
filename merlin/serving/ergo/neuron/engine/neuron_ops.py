@@ -558,6 +558,7 @@ class HostArena:
         self.slot: dict = {}
         self.free: list = []
         self.next = 0
+        self.hold: list | None = None  # slots released inside an open window (begin_window), freed at end_window
         self.stage: dict = {}
         for nb in buckets:
             self.staging(nb)
@@ -572,10 +573,20 @@ class HostArena:
                               for sh, dt in self.per_page]
         return self.stage[nb]
 
+    def begin_window(self) -> None:
+        self.hold = []
+
+    def end_window(self) -> None:
+        self.free.extend(self.hold or ())
+        self.hold = None
+
+    def _drop(self, s_: int) -> None:
+        (self.free if self.hold is None else self.hold).append(s_)
+
     def alloc(self, hid) -> int:
         old = self.slot.pop(hid, None)
         if old is not None:
-            self.free.append(old)
+            self._drop(old)
         s_ = self.free.pop() if self.free else self.next
         if s_ == self.next:
             self.next += 1
@@ -589,7 +600,7 @@ class HostArena:
         s_ = self.slot.pop(hid, None)
         if s_ is None:
             return False
-        self.free.append(s_)
+        self._drop(s_)
         return True
 
     def clear(self) -> None:
@@ -1089,7 +1100,8 @@ class NeuronOps:
         return ar[pool]
 
     def _slab_flush(self, kind: str, pool: str, run) -> None:
-        """One ERGO_KV_SLAB batch on this rank's local pages: spill [(page, hid)] or fill [(hid, page)]."""
+        """One ERGO_KV_SLAB batch on this rank's local pages: spill [(page, slot)] or fill [(slot, page)] (arena slots,
+        chosen when the op was planned: see _run_ops_slab)."""
         _, parts = self._kv_parts(pool)
         A = self._arena(pool)
         pk = self.__dict__.setdefault("_r_kvpack", kv_pack_body if self.cp_impl == "torch" else self._comp_small(kv_pack_body))
@@ -1099,23 +1111,31 @@ class NeuronOps:
             stg = A.staging(nb)
             for h, t in zip(stg, pk(parts, rows.to(self.dev))):
                 h.copy_(t)
-            A.put([A.alloc(hid) for _, hid in run], stg)
+            A.put([sl for _, sl in run], stg)
         else:
             rows, nb = self._kv_rows([pg for _, pg in run], pool)
             stg = A.staging(nb)
-            A.get([A.slot[hid] for hid, _ in run], stg)
+            A.get([sl for sl, _ in run], stg)
             uk(parts, rows.to(self.dev), tuple(h.to(self.dev) for h in stg))
 
     def _run_ops_slab(self, ops) -> None:
-        """ERGO_KV_SLAB v2 (62cc43b): batch step spills and fills per pool kind across take()'s hfree interleave,
-        preserving sequential run_ops semantics bitwise (spills flush before fills; hazards on pending fill targets,
-        pending host ids, or duplicate fill targets flush first; hfree of pending host ids is deferred; lsync flushes)."""
+        """ERGO_KV_SLAB v3: a window of tier ops runs all its spills (per pool kind, one batch each) before all its
+        fills. Bitwise equal to running the ops one by one: a spill takes its arena slot and a fill reads the slot its
+        hid has WHEN IT IS PLANNED, and slots released in the window (hfree, a hid spilled again) go back to the free
+        list only at the window's end, so a hid reused right after its hfree (the real take() stream: spill / fill /
+        hfree alternate on single pages with ids reused at once) no longer forces a flush per page. The window ends
+        first only when a spill would read a device page an earlier fill of the window wrote, when two fills write one
+        page, or at an lsync."""
         S: dict = {}
         F: dict = {}
         targets: dict = {}
-        fhids: dict = {}
-        pend: set = set()
-        deferred: list = []
+        used: dict = {}  # pool -> arena with an open window
+
+        def arena(pool):
+            if pool not in used:
+                used[pool] = self._arena(pool)
+                used[pool].begin_window()
+            return used[pool]
 
         def flush():
             for pool, run in S.items():
@@ -1126,14 +1146,12 @@ class NeuronOps:
                 cap = self._kv_buckets(pool)[-1]
                 for c in range(0, len(run), cap):
                     self._slab_flush("fill", pool, run[c:c + cap])
-            for hid in deferred:
-                self._slab_release(hid)
+            for A in used.values():
+                A.end_window()
+            used.clear()
             S.clear()
             F.clear()
             targets.clear()
-            fhids.clear()
-            pend.clear()
-            deferred.clear()
 
         for op in ops:
             if op[0] in ("spill", "fill") and op[1] == "g" and self.cp > 1:
@@ -1144,21 +1162,19 @@ class NeuronOps:
                 op = (op[0], "g", loc, op[3]) if op[0] == "spill" else (op[0], "g", op[2], loc)
             if op[0] == "spill":
                 _, pool, page, hid = op
-                if page in targets.get(pool, ()) or hid in pend:
+                if page in targets.get(pool, ()):
                     flush()
-                S.setdefault(pool, []).append((page, hid))
-                pend.add(hid)
+                S.setdefault(pool, []).append((page, arena(pool).alloc(hid)))
             elif op[0] == "fill":
                 _, pool, hid, page = op
-                if page in targets.get(pool, ()) or hid in fhids.get(pool, ()):
+                if page in targets.get(pool, ()):
                     flush()
-                F.setdefault(pool, []).append((hid, page))
+                F.setdefault(pool, []).append((arena(pool).slot[hid], page))
                 targets.setdefault(pool, set()).add(page)
-                fhids.setdefault(pool, set()).add(hid)
-                pend.add(hid)
             elif op[0] == "hfree":
-                if op[1] in pend:
-                    deferred.append(op[1])
+                for A in list(used.values()) or ():
+                    if A.release(op[1]):
+                        break
                 else:
                     self._slab_release(op[1])
             elif op[0] == "lsync":
@@ -1208,8 +1224,10 @@ class NeuronOps:
             ref = {p_: [tuple(t[p_ * PAGE:(p_ + 1) * PAGE].to("cpu", copy=True) for t in ts) for ts in zip(*parts)]
                    for p_ in pages}
             hids = [("kvslab-selfcheck", pool, p_) for p_ in pages]
-            self._slab_flush("spill", pool, list(zip(pages[:k1], hids[:k1])))
-            self._slab_flush("spill", pool, list(zip(pages[k1:], hids[k1:])))
+            A = self._arena(pool)
+            slots = [A.alloc(h_) for h_ in hids]
+            self._slab_flush("spill", pool, list(zip(pages[:k1], slots[:k1])))
+            self._slab_flush("spill", pool, list(zip(pages[k1:], slots[k1:])))
             for ts in parts:
                 for t in ts:
                     for p_ in pages:
@@ -1218,11 +1236,10 @@ class NeuronOps:
                             if t.dtype == torch.float8_e4m3fn else
                             torch.full((PAGE,) + tuple(t.shape[1:]), 7, dtype=t.dtype).to(self.dev)
                         )
-            A = self._arena(pool)
             for stg in A.stage.values():
                 for st in stg:
                     A._u8(st).zero_()
-            self._slab_flush("fill", pool, list(zip(hids[::-1], pages[::-1])))
+            self._slab_flush("fill", pool, list(zip(slots[::-1], pages[::-1])))
             for h in hids:
                 self._arena(pool).release(h)
             for p_ in pages:
