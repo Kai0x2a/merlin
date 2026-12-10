@@ -543,6 +543,11 @@ KV_BATCH_PAGES = (4, 16, 64, 256)
 KV_BATCH_BYTES = int(float(os.environ.get("ERGO_KV_BATCH_MB", "32")) * 2**20)
 KV_SLAB = os.environ.get("ERGO_KV_SLAB", "0") == "1"
 KV_SLAB_CHUNK_BYTES = 64 * 2**20
+# Issue 80 / 104 (opt-in, ERGO_KV_SLAB_RUNS=1): HostArena put / get copy each run of consecutive slots (in one chunk,
+# in batch order) with one slice copy_ per part instead of an index_select (a temporary) + index_copy_ per chunk.
+# The same bytes land in the same places. CPU, C32 FP8 global page shape (16 layers, 4 parts, 528 KiB), 4 threads:
+# 62 pages 9.5 -> 0.7 ms (consecutive slots) / 2.4 ms (LIFO or random slots), 16 pages 2.3 -> 0.2 / 0.6 ms.
+KV_SLAB_RUNS = os.environ.get("ERGO_KV_SLAB_RUNS", "0") == "1"
 
 
 class HostArena:
@@ -619,12 +624,33 @@ class HostArena:
         return {c: ((torch.tensor(b)[:, None] * PAGE + ar).reshape(-1), (torch.tensor(r)[:, None] * PAGE + ar).reshape(-1))
                 for c, (b, r) in out.items()}
 
+    def _runs(self, slots):
+        """[(chunk, page offset in it, batch page index, pages)]: maximal runs of consecutive slots in one chunk."""
+        out: list = []
+        for j, s_ in enumerate(slots):
+            c, o = divmod(s_, self.CH)
+            if out and out[-1][0] == c and out[-1][1] + out[-1][3] == o and out[-1][2] + out[-1][3] == j:
+                out[-1][3] += 1
+            else:
+                out.append([c, o, j, 1])
+        return out
+
     def put(self, slots, stg) -> None:
+        if KV_SLAB_RUNS:
+            for c, o, j, k in self._runs(slots):
+                for jp, st in enumerate(stg):
+                    self._u8(self.chunks[c][jp])[:, o * PAGE:(o + k) * PAGE].copy_(self._u8(st)[:, j * PAGE:(j + k) * PAGE])
+            return
         for c, (bi, ri) in self._groups(slots).items():
             for jp, st in enumerate(stg):
                 self._u8(self.chunks[c][jp]).index_copy_(1, ri, self._u8(st).index_select(1, bi))
 
     def get(self, slots, stg) -> None:
+        if KV_SLAB_RUNS:
+            for c, o, j, k in self._runs(slots):
+                for jp, st in enumerate(stg):
+                    self._u8(st)[:, j * PAGE:(j + k) * PAGE].copy_(self._u8(self.chunks[c][jp])[:, o * PAGE:(o + k) * PAGE])
+            return
         for c, (bi, ri) in self._groups(slots).items():
             for jp, st in enumerate(stg):
                 self._u8(st).index_copy_(1, bi, self._u8(self.chunks[c][jp]).index_select(1, ri))
