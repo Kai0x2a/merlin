@@ -339,10 +339,12 @@ def _make_prefill_kernel(name: str = PREFILL_KERNEL):
 
 
 _PREFILL_K = _make_prefill_kernel()
-# Issue 20: impl "nki"'s kernel with the mid-chunk snapshot output (`kda_prefill(..., snap=)`; device, one LNC2 core,
-# T 2048: bitwise kda_prefill_tkg2_bd's z / state, the snapshot bitwise a split step's state, 1221.5 vs 1213.2 us)
-PREFILL_SNAP_KERNEL = "kda_prefill_tkg2_bd_snap"
-_PREFILL_K_SNAP = _make_prefill_kernel(PREFILL_SNAP_KERNEL)
+# Issue 20: the served kernel's form with the mid-chunk snapshot output (`kda_prefill(..., snap=)`): the same math as
+# PREFILL_KERNEL, so a chunk with a snapshot is bitwise the plain chunk and the snapshot bitwise a split step's state
+# (device, one LNC2 core, T 2048, tkg2_bd: 1221.5 vs 1213.2 us). A served kernel without a _snap form: no snap.
+SNAP_KERNELS = {"kda_prefill_tkg2": "kda_prefill_tkg2_snap", "kda_prefill_tkg2_bd": "kda_prefill_tkg2_bd_snap"}
+PREFILL_SNAP_KERNEL = SNAP_KERNELS.get(PREFILL_KERNEL)
+_PREFILL_K_SNAP = _make_prefill_kernel(PREFILL_SNAP_KERNEL) if PREFILL_SNAP_KERNEL else None
 
 
 def _make_front_kernel(name: str):
@@ -706,7 +708,7 @@ def _prefill_block_nki(x, w, conv, ssm, nv, bars, kernel=None, front=None, snap=
         z, S = (kernel or _prefill_kernel)(*args)
     else:
         if kernel is not None or _PREFILL_OVERRIDE is not None or _PREFILL_K_SNAP is None:
-            raise ValueError("kda_prefill(snap=) runs impl 'nki''s kernel (kda_prefill_tkg2_bd_snap) only")
+            raise ValueError("kda_prefill(snap=) runs the served kernel's _snap form (SNAP_KERNELS) only")
         chunk = snap.to(torch.float32).reshape(1, 1) / CHUNK - 1  # the 64-token chunk the snapshot ends (exact)
         z, S, S_m = _PREFILL_K_SNAP[PREFILL_PROGS](*args, chunk.expand(128, 1).contiguous())
     out = F.linear(z[:T], w["o_proj"]).float()  # round 13: the fp32 o_proj partial (kept fp32 at the source)

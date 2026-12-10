@@ -63,8 +63,25 @@ def _row_linear():
     mp.undo()
 
 
+@pytest.fixture(scope="module", params=sorted(K.SNAP_KERNELS))
+def served(request):
+    """Every served-kernel choice (kda.PREFILL_KERNEL) with its _snap form: the plain path and the snapshot path run
+    the same math (issue 20 follows PR #121's revert to kda_prefill_tkg2)."""
+    mp = pytest.MonkeyPatch()
+    mp.setattr(K, "_PREFILL_K", K._make_prefill_kernel(request.param))
+    mp.setattr(K, "_PREFILL_K_SNAP", K._make_prefill_kernel(K.SNAP_KERNELS[request.param]))
+    yield request.param
+    mp.undo()
+
+
+def test_served_kernel_has_a_snap_form():
+    assert K.PREFILL_KERNEL in K.SNAP_KERNELS and K.PREFILL_SNAP_KERNEL == K.SNAP_KERNELS[K.PREFILL_KERNEL]
+    from merlin.serving.glm5_flash.neuron.ops import kda_prefill_nki as KP
+    assert all(hasattr(KP, a) and hasattr(KP, b) for a, b in K.SNAP_KERNELS.items())
+
+
 @pytest.fixture(scope="module")
-def base256(_row_linear):
+def base256(_row_linear, served):
     w, x, conv0, ssm0 = _case(256)
     return (w, x, conv0, ssm0), K.kda_prefill(x, w, conv0, ssm0, _i(256))
 

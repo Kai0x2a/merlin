@@ -426,6 +426,12 @@ def kda_prefill_tkg2(y, yin, f_b, g_b, aux, ssm):
     return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH)
 
 
+def kda_prefill_tkg2_snap(y, yin, f_b, g_b, aux, ssm, snapc):
+    """Issue 20: `kda_prefill_tkg2` plus the state after chunk `snapc` (see `kda_prefill_tkg2_bd_snap`): z and ssm_out
+    are tkg2's, ssm_snap the state a tkg2 step ending at token 64 (snapc + 1) leaves."""
+    return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, snapc=snapc)
+
+
 def kda_prefill_tkg3(yin, convst, wcm, f_b, g_b, aux, ssm):
     """The pipelined prefill kernel with the causal conv + SiLU in-kernel (plan 5): q | k | v come from yin's raw
     projections and the incoming conv state convst [3, 3C] bf16; wcm [128, 4, 3, Hl] fp32 = the conv weights
