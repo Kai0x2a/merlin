@@ -1279,3 +1279,103 @@ the torch front differently from the isolated region: the cost-model disagreemen
 fronts' timings do not depend on the selection; the union part uses #74's synthetic one); the TP all-gather of the mask
 (the same bytes in both forms). The shared-block case (nr 128) pays +12% in the kernel for its 16-byte output runs; a
 torch-side interleave of two [P, 8] halves would remove that.
+
+## Row-position-independent decode attention for the latency layout (`dsa_decode_tkg_iso`)
+
+The decode attention of the 64-rank latency layout (`decode_layout="l64"`) at R > 1 rows: C2 / C4 and the C1 MTP
+verify. The engine passes `dsa_forward(..., decode_kernel=dsa.decode_iso_kernel())` (wired in a later PR); every
+other caller keeps the production kernel. Ported from glm5-trn2 00974375 (`ops/dsa_decode_iso.py`, bca2d1d9).
+
+**Why.** Row b's open-pool tail tokens sit on partitions 4 b'..4 b' + 3 of its program (b' = its program-local index).
+K1 sums each partition's 17 blocks (16 selection blocks + the tail) before the partition sum, so the rounding of the
+fp32 denominator depends on b'. On device (campaign C2 / C4 plan 1, job j13, C4, 4 rows), rows 1 and 3 differed
+from the same rows decoded alone; rows 0 and 2 were equal.
+
+**Design.** `_decode(iso=True)`, entry `dsa_decode_tkg_iso` (impl rev iso.1). After P = bf16(E), the tail block of E
+is copied out and zeroed (an exact +0.0), so the per-partition sums cover the 16 selection blocks only, with pool p
+on partition p for every b'. The tail weights get their own exact 3-way bf16 split. Their partition sums go into
+the same PSUM denominators after the selection's. Every value a row's denominator adds is then independent of b'
+and of its batch mates. Nothing else changes: o differs from K1's only in the rounding of the denominators.
+
+The campaign built the variant by text replacement of its kernel. That kernel was still the round-8 loop (K0);
+merlin's production entry is K1 (plan 9, above), and the replaced lines no longer exist. Here iso is an explicit
+arm of `_decode`, like K2 / K3 / lse. There is no generated module, and the NKI cache-key salt covers it like every
+arm. Checks of the default paths against the tree before this change:
+- every entry (`dsa_decode_tkg`, K0-K3, lse) makes the same nisa / allocation calls, with bitwise outputs, at Hl 8
+  B 2 / 8 / 16 / 32, Hl 2 B 2 / 4 / 6, and lse at Hl 64;
+- the production NEFF (B 8, Hl 8) differs only in debug info and its output path.
+
+`dsa_forward` and `mla_attention_decode_front` gained only the `decode_kernel` / `kernel` argument (default None).
+`decode_iso_kernel()` builds the kernel on first use. Built at import, it would renumber the wrap_nki registry of
+the kernels registered after it.
+
+**Measured (campaign, Trn2).**
+- j16: with iso, the startup check `l64_rows` finds all 4 C4 rows bitwise equal alone vs joint (C2's 2
+  rows too).
+- j16 TPOT is unchanged: C4 22.17-22.30 ms (j13 without iso: 22.14), C2 16.81-17.20 ms (16.79-17.25).
+- The NKI simulator and BIRSim do not reproduce j13's o_lat difference: the bf16 output rounding absorbs a 1-ulp
+  denominator. A one-layer, one-core sweep (j16) showed every op bitwise equal either way.
+
+**CPU checks (this port, `tests/test_dsa_decode_iso.py`).**
+- Simulator, Hl 2, B 2 / 4 / 6: bitwise the campaign's served kernel (K0 + iso).
+- Each row is bitwise equal at every position and with other batch mates.
+- The fp32 denominators (a test-only lse build) are bitwise equal at every position. The production kernel's move:
+  2 of 16 (row, position) pairs at B 4, 10 of 36 at B 6.
+- Error against the fp32 token-set reference equals the production kernel's (1.8-1.9e-3).
+- BIRSim: rows 1 and 3 are bitwise equal alone at other indices.
+
+**Dropped.** The source-replacement module and its K0 base, and the `l64.DSA_ISO` switch. It was served True: the
+l64 engine uses this kernel at R > 1, and the production kernel at R 1, where the row is always at index 0.
+
+## CP decode site fusion (issue #21 item 2, `Profile.dsa_cp_fuse`)
+
+A profile setting: `Profile.dsa_cp_fuse` -> `EngineConfig.dsa_cp_fuse` -> `dsa.set_cp_fuse` (the Engine, beside
+`ARENA_CP`). Level 2 on AGENTX_C1 and AGENTX_UC_C1, 0 on every other profile. It applies only to one-request
+`cp_decode` calls on the select kernels (B == n, `_fuse_level`): the C1 solo verify step's 14 CP-8 DSA sites (11
+verify layers + 3 MTP draft passes; B 4, n 4, Hl 8). Every other call, and every call at level 0, traces the unfused
+site's ops unchanged, and the fused kernels are registered only at a level >= 1 (`cp_fuse_kernels`: registering them
+at import would renumber the kernels registered after them).
+
+It folds the torch glue between the site's kernels into them: the merge candidates (`gidx`, two gathers, two wheres,
+the stack), the open pool's tail (owner / count / row) and `decode_kernel_args_cp` (~15 ops: ids, clamps, transposed
+id / mask tiles, the tail mask, a cat).
+
+- **Level 1 (bitwise the unfused site).** `cp_local_select_cand_tkg` also writes the merge candidates [B, 2, 512]
+  (score, global index; -inf / 2^24 on the empty slots) in the layout the all-gather takes: the k-th pick's score by
+  the compaction's one-hot matmul over an exact bf16 3-way split of the scores and a masked free-axis sum (one non-zero
+  term), the global index `id + (id >> 9) (cp - 1) 512 + 512 rank` (contract: `cp_local_select_ref(cand=1)` =
+  `cp_candidates`, a zero score's sign aside). `dsa_decode_nki.dsa_decode_tkg_lse_cp(q_lat, lat_rows, sel, keep,
+  base_r, start, cp)` builds (idxT, orow, bias) in the kernel (`_cp_args`: int32 bitvec ops for base / rank / page /
+  owner, per-row values broadcast to every partition by an exact split and ones matmuls, sel / keep read by a static
+  element-strided pattern) and then runs `dsa_decode_tkg_lse`'s instruction stream (contract:
+  `decode_lse_cp_reference`). It is a `cpa` arm of `_decode`, never combined with `iso`.
+- **Level 2 (not bitwise by construction).** Level 1 plus the rank-local indexer scores in the local select kernel
+  (`cp_local_select_qk_tkg`, fed the torch page gather `arena_pk_ctx`): per 128-pool column a TensorE transpose of the
+  key tile, a bf16 matmul with q^T (exact products, fp32 PSUM), relu(x 128^-0.5) on ScalarE, x wts and the head sum
+  on VectorE. Scores within ~7e-8 rel of `arena_scores` (simulator); the selection is exact on the kernel's own scores
+  (round 14's front contract). Only at 8192 <= Pl <= 32768 (`_qk_ok`; below `CP_FUSE_SCORES_MIN_POOLS` the torch
+  scores are cheaper, KNOWN_DEAD_ENDS.md), level 1 below.
+- The pk page gather stays in torch: reading the request's pages straight from the arena needs a scalar-offset DMA
+  spanning several rows, outside the device-proven form (NOTES.md "Device-safety rules").
+
+Per site on device (one LNC2 core, B 4, n 4, Hl 8, cp 8; the whole site as one compiled region, the collectives
+replaced by the same local stand-ins in every arm; o bitwise the unfused site in every arm on these inputs), the level
+the C1 profiles serve in bold:
+
+| C (Pl) | unfused | level 1 | level 2 | saved |
+|---|---|---|---|---|
+| 32,768 (1,024) | 319.2 us | **248.9 us** | (scores gated off) | 70.3 us |
+| 131,072 (4,096) | 348.4 us | **273.4 us** | (scores gated off) | 75.0 us |
+| 262,144 (8,192) | 380.0 us | 309.0 us | **302.8 us** | 77.2 us |
+| 393,216 (12,288) | 456.1 us | 376.4 us | **326.0 us** | 130.1 us |
+| 1,048,576 (32,768) | 634.4 us | 547.8 us | **437.4 us** | 197.0 us |
+
+Tests: `neuron/tests/test_dsa_cp_fuse.py` (simulator: the candidates and the fused attention bitwise their contracts,
+the in-kernel scores within 1e-6 with the selection exact on them; an 8-rank emulation of `cp_decode` and of the
+startup self-test, with the contracts and with the simulated kernels); `tests/test_dsa_cp_fuse_profiles.py` (the
+profile levels, the engine wiring, the self-test registration, no environment flag). Startup self-test at a level >= 1:
+`dsa_cp_decode_fuse_<C>` at the profile's smallest and largest verify buckets (real collectives, fused vs unfused site;
+bitwise where the scores stay in torch, rel <= TOL with them in the kernel).
+
+Not measured on device: the real CP-8 collectives (the fusion changes none), a served C1 run, level 2's selection on
+real text at near-ties (the kernel's scores differ from the compiled torch scores by fp32 summation order).
