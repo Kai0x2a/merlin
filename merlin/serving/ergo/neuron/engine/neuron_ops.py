@@ -1137,15 +1137,7 @@ class NeuronOps:
                 used[pool].begin_window()
             return used[pool]
 
-        def flush():
-            for pool, run in S.items():
-                cap = self._kv_buckets(pool)[-1]
-                for c in range(0, len(run), cap):
-                    self._slab_flush("spill", pool, run[c:c + cap])
-            for pool, run in F.items():
-                cap = self._kv_buckets(pool)[-1]
-                for c in range(0, len(run), cap):
-                    self._slab_flush("fill", pool, run[c:c + cap])
+        def close():
             for A in used.values():
                 A.end_window()
             used.clear()
@@ -1153,34 +1145,50 @@ class NeuronOps:
             F.clear()
             targets.clear()
 
-        for op in ops:
-            if op[0] in ("spill", "fill") and op[1] == "g" and self.cp > 1:
-                G = op[2] if op[0] == "spill" else op[3]
-                loc = self.smap.local_on(G, self.g, self.pair_u)
-                if loc is None:
-                    continue
-                op = (op[0], "g", loc, op[3]) if op[0] == "spill" else (op[0], "g", op[2], loc)
-            if op[0] == "spill":
-                _, pool, page, hid = op
-                if page in targets.get(pool, ()):
+        def flush():
+            try:
+                for pool, run in S.items():
+                    cap = self._kv_buckets(pool)[-1]
+                    for c in range(0, len(run), cap):
+                        self._slab_flush("spill", pool, run[c:c + cap])
+                for pool, run in F.items():
+                    cap = self._kv_buckets(pool)[-1]
+                    for c in range(0, len(run), cap):
+                        self._slab_flush("fill", pool, run[c:c + cap])
+            finally:  # an error must not leave a window open (A.hold would keep deferring every later release)
+                close()
+
+        try:
+            for op in ops:
+                if op[0] in ("spill", "fill") and op[1] == "g" and self.cp > 1:
+                    G = op[2] if op[0] == "spill" else op[3]
+                    loc = self.smap.local_on(G, self.g, self.pair_u)
+                    if loc is None:
+                        continue
+                    op = (op[0], "g", loc, op[3]) if op[0] == "spill" else (op[0], "g", op[2], loc)
+                if op[0] == "spill":
+                    _, pool, page, hid = op
+                    if page in targets.get(pool, ()):
+                        flush()
+                    S.setdefault(pool, []).append((page, arena(pool).alloc(hid)))
+                elif op[0] == "fill":
+                    _, pool, hid, page = op
+                    if page in targets.get(pool, ()):
+                        flush()
+                    F.setdefault(pool, []).append((arena(pool).slot[hid], page))
+                    targets.setdefault(pool, set()).add(page)
+                elif op[0] == "hfree":
+                    for A in list(used.values()) or ():
+                        if A.release(op[1]):
+                            break
+                    else:
+                        self._slab_release(op[1])
+                elif op[0] == "lsync":
                     flush()
-                S.setdefault(pool, []).append((page, arena(pool).alloc(hid)))
-            elif op[0] == "fill":
-                _, pool, hid, page = op
-                if page in targets.get(pool, ()):
-                    flush()
-                F.setdefault(pool, []).append((arena(pool).slot[hid], page))
-                targets.setdefault(pool, set()).add(page)
-            elif op[0] == "hfree":
-                for A in list(used.values()) or ():
-                    if A.release(op[1]):
-                        break
-                else:
-                    self._slab_release(op[1])
-            elif op[0] == "lsync":
-                flush()
-                ring_sync(self, op, self.r_lsync)
-        flush()
+                    ring_sync(self, op, self.r_lsync)
+            flush()
+        finally:
+            close()  # an error while planning (e.g. a fill of a hid that is not stored) also closes the windows
 
     def _slab_release(self, hid) -> None:
         for A in self.__dict__.get("_arenas", {}).values():
