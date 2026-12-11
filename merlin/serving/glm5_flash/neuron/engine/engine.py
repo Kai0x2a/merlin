@@ -11,7 +11,9 @@ rows. One compiled region per layer:
 
 plus an embed region (vocab-parallel embedding, reduce_scatter(tp)) and two head regions (final mix + norm +
 vocab-parallel lm_head + local argmax; then all_gather + combine + all_gather(world) of the ids, kept separate as in
-the Qwen engine, where a combined head region intermittently picked the runner-up token).
+the Qwen engine, where a combined head region intermittently picked the runner-up token). glm-8k1k-c1 plan 5: the solo
+verify (`EngineConfig.head_world_on`) runs them world-sharded instead (`r_head_world` / `r_combine_world`: every rank
+computes every DP group's rows over a quarter of its vocab shard; the same ids bit for bit).
 
 Round 13: every cross-rank partial is fp32, produced at the source by the ops (MoE / shared expert / dense FFN partials
 of `moe.ffn_partial`, the KDA and DSA o_proj partials): both reduce_scatters sum fp32 and `hc_post` takes the fp32 sum
@@ -97,23 +99,18 @@ PREFILL_MHC_IN_ATTN = True
 PAD_ROWS_MASKED = True
 
 # i15 plan 30 (prefill MoE partial in BF16; operator steer 2026-11-22: BF16 activations allowed on the prefill MoE world
-# dispatch / combine): the dtype of the owner-routed prefill MoE layers' FFN partial and its world reduce-scatter
-# (`_ffn_core`'s own_route branch only; decode, the dense FFN layers and every TP collective stay fp32):
-#   "fp32"  the partial fp32, fp32 RS (the parent revision's graphs)
-#   "bf16"  the partial born BF16 (`moe.ffn_fp8_prefill(bf16=True)`: the shared shard's GEMM output and the FP8 prefill
-#           kernel's in-place read-modify-write in bf16, `moe_fp8_prefill_iprb`), BF16 RS, y upcast after the RS
-#   "bf16_fp32rs"  (B') the partial born BF16 as "bf16", upcast exactly to fp32, fp32 world RS: the cross-rank sum
-#           stays fp32 (j69: the in-region RS is not exposed; B's -34.5 ms per step came from the bf16 producers)
-#   "c1" / "c2"  probe diagnostics: the fp32 partial cast to bf16 and back (fp32 RS) / cast to bf16 (bf16 RS)
-# Default "bf16" (B). Plan 30 step 1, service-path prefill steps on one replica (j69 / j73, rank-0 medians of 12 steps):
-# c0 / tail step 754.0 / 740.5 ms (A) -> 720.2 / 706.1 (B, -33.8 / -34.5) vs 780.3 / 766.5 (B', +26: its exact upcast
-# pass of the [16384, 4096] partial lands on the critical rank); C2 (fp32 partial cast to bf16 + bf16 RS) -1.8 ms: the
-# world RS is not exposed, B's gain is the bf16 producers (MoE FFN region 9.94 -> 9.14 ms per layer). Numerics vs A:
-# layer-local rel <= 5.77e-3 (B; B' 2.0e-3), 10 of 10 high-margin greedy ids equal (13 of 16 overall: the 3 flips at A
-# margins 0.31-0.45), repeats (ids + valid rows) and group isolation bitwise. The startup self-test runs the bf16 kernel
-# at M 16384 (selftest MOE_PREFILL_BF16_CASE). "fp32" restores the parent revision's graphs.
-PREFILL_PART = "bf16"
-PREFILL_PARTS = ("fp32", "bf16", "bf16_fp32rs", "c1", "c2")
+# dispatch / combine): the owner-routed prefill MoE layers' FFN partial is born BF16 (`_ffn_core` part "bf16", passed
+# by the prefill step for every MoE layer: `moe.ffn_fp8_prefill(bf16=True)`, the shared shard's GEMM output and the FP8
+# prefill kernel's in-place read-modify-write in bf16, `moe_fp8_prefill_iprb`), BF16 world RS, y upcast after the RS.
+# Decode, the dense FFN layers and every TP collective stay fp32 (part "fp32", the parent revision's graphs).
+# Plan 30 step 1, service-path prefill steps on one replica (j69 / j73, rank-0 medians of 12 steps): c0 / tail step
+# 754.0 / 740.5 ms (A, fp32) -> 720.2 / 706.1 (B, bf16: -33.8 / -34.5) vs 780.3 / 766.5 (B', the bf16 partial upcast
+# to fp32 for an fp32 RS, +26: its exact upcast pass of the [16384, 4096] partial lands on the critical rank); C2 (fp32
+# partial cast to bf16 + bf16 RS) -1.8 ms: the world RS is not exposed, B's gain is the bf16 producers (MoE FFN region
+# 9.94 -> 9.14 ms per layer). Numerics vs A: layer-local rel <= 5.77e-3 (B; B' 2.0e-3), 10 of 10 high-margin greedy ids
+# equal (13 of 16 overall: the 3 flips at A margins 0.31-0.45), repeats (ids + valid rows) and group isolation bitwise.
+# The startup self-test runs the bf16 kernel at M 16384 (selftest MOE_PREFILL_BF16_CASE). (The B' / C1 / C2 probe arms
+# of the former PREFILL_PART switch were removed.)
 
 # Plan 7 (decode multi-layer regions, ./decode_blocks.py): at decode the layers run as one region per layer-pattern
 # period instead of one per layer: the leading KDA(dense) layers, then one block per DSA layer and the KDA layers after
@@ -334,8 +331,9 @@ def _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix,
     base (AgentX stage 0, EngineConfig.arena_tokens): int32 [B] arena offsets of the rows' requests: the caches are the
     layer's token arena (lat, ik / ig = the slots' ik / ig rings, pk) and the op is `dsa.arena_forward` (nrow: decode
     rows per request, the verify block); None: the per-slot caches and `dsa.dsa_forward`.
-    drows (uc-c1 plan 4, static, decode on the arena only; None: every row): the op runs on the group's first drows
-    rows (the solo verify's live block: drows / nrow requests); the other rows' partial is 0, they write nothing."""
+    drows (uc-c1 plan 4, static, decode on the arena only (`_ar`); None: every row): the op runs on the group's first
+    drows rows (the solo verify's live block: drows / nrow requests); the other rows' partial is 0, they write
+    nothing."""
     from ..ops import dsa
 
     hn, cf = mhc.hc_pre_norm(streams, w["hc"]["attn"], w["hc"]["in_norm"], eps, mix_dtype=mix) if hc is None else hc
@@ -360,8 +358,13 @@ def _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix,
 
 def _ar(base, nrow: int = 1, drows=None) -> dict:
     """AgentX stage 0: `_attn_dsa`'s arena keywords, only with an arena (the per-slot call keeps its signature);
-    uc-c1 plan 4: drows only when given."""
-    out = {} if base is None else {"base": base, "nrow": nrow}
+    uc-c1 plan 4: drows when given, and (glm-8k1k-c1 plan 2) only with an arena. On the per-slot caches the solo
+    verify elides its KDA sites only: `dsa.dsa_forward`'s decode kernel (K1) rounds a row's softmax denominators by the
+    row's index in its program, which a drows-row call changes for half the live rows (dsa.md "Row-position-independent
+    decode attention"), so the DSA sites keep every row and the live rows stay bitwise the full form's."""
+    if base is None:
+        return {}
+    out = {"base": base, "nrow": nrow}
     if drows is not None:
         out["drows"] = drows
     return out
@@ -396,10 +399,11 @@ def _ffn_core(hn, w, impl, own_route=False, keep_own=None, keep_all=None, part="
     0 = a padded row (None: every row valid); a padded row's routing weights become 0 (`moe.keep_routing`) and no
     routed expert computes it. Owner routing applies keep_own before the routing gather; the replicated router takes
     keep_all (gathered from keep_own here when only that is given: not a production combination).
-    part: the owner-routed MoE partial's dtype mode (PREFILL_PART, i15 plan 30); y is fp32 in every mode."""
+    part: the owner-routed MoE partial's dtype, "fp32" or "bf16" (the prefill MoE layers, i15 plan 30); y is fp32 in
+    both."""
     from ..ops import moe
 
-    assert part in PREFILL_PARTS, part
+    assert part in ("fp32", "bf16"), part
 
     rows = _ag(hn, "world")
     if own_route and _owner_routed(impl, rows.shape[0], w["ffn"]):
@@ -407,16 +411,9 @@ def _ffn_core(hn, w, impl, own_route=False, keep_own=None, keep_all=None, part="
         wts = moe.keep_routing(wts, keep_own)
         r = _ag(torch.cat([wts, ids.to(torch.float32)], 1), "world")  # ids < 288: exact in fp32
         kw = {} if keep_all is None else {"keep": keep_all}  # owner routing: keep_own is already in the weights
-        if part in ("bf16", "bf16_fp32rs"):
+        if part == "bf16":
             kw["bf16"] = True  # i15 plan 30: the partial born bf16
-        mode = part
         part = moe.ffn_fp8_prefill(rows, w["ffn"], routing=(r[:, : moe.TOP_K], r[:, moe.TOP_K :]), **kw)
-        if mode == "bf16_fp32rs":
-            part = part.float()  # exact upcast: the world RS sums fp32
-        elif mode == "c1":
-            part = part.to(torch.bfloat16).float()
-        elif mode == "c2":
-            part = part.to(torch.bfloat16)
     else:
         if keep_all is None and keep_own is not None and "gate" in w["ffn"]:
             keep_all = _ag(keep_own, "world")
@@ -479,7 +476,7 @@ def r_attn_dsa_mhc(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb,
 
 def r_ffn_core(hn, w, impl, own_route=False, keep_own=None, part="fp32"):
     """Plan 27: the prefill FFN region without mHC: AG(world) -> partial -> RS(world) -> y fp32 [rows, 4096].
-    keep_own: this rank's rows' validity (i15 plan 2). part: PREFILL_PART (i15 plan 30)."""
+    keep_own: this rank's rows' validity (i15 plan 2). part: "bf16" on the MoE layers (i15 plan 30), else "fp32"."""
     if part == "fp32":
         return _ffn_core(hn, w, impl, own_route, keep_own)
     return _ffn_core(hn, w, impl, own_route, keep_own, part=part)
@@ -524,6 +521,25 @@ def r_combine(vals, ids):
     v = _ag(vals.unsqueeze(0), "tp")
     i = _ag(ids.unsqueeze(0), "tp")
     return _ag(mhc.combine_argmax(v, i), "world")
+
+
+def r_head_world(streams, w_q):
+    """glm-8k1k-c1 plan 5 (`EngineConfig.head_world`, the solo verify): streams [B/tp, 4, D] -> the packed local (max
+    value, id) [dp * B, 2] of EVERY DP group's rows over this rank's quarter `w_q` of its TP vocab shard
+    (`mhc.head_quarter`). The world all-gather of each rank's own final hidden rows is group-major (row g * B + j, as
+    r_head's TP gather orders a group's rows); each row's logits over the quarter are r_head's columns of it, bit for
+    bit (device probe j25)."""
+    h = _ag(mhc.final_hidden(streams, w_q), "world")
+    return mhc.pack_argmax(*mhc.local_argmax(mhc.lm_head_logits(h, w_q), w_q))
+
+
+def r_combine_world(packed, dp: int, tp: int):
+    """plan 5: [dp * B, 2] packed local pairs -> every group's greedy ids in r_combine's layout [world * B] (rank r's
+    copy of its group's B ids at r * B: an exact expand), on every rank: one world all-gather, `combine_argmax` over the
+    world's shards (max value, lowest token id)."""
+    ids = mhc.combine_packed(_ag(packed.unsqueeze(0), "world"))  # [dp * B]
+    B = ids.shape[0] // dp
+    return ids.view(dp, 1, B).expand(dp, tp, B).reshape(dp * tp * B)
 
 
 def r_head_logits(streams, w_head, rows):
@@ -661,6 +677,9 @@ class Engine:
         assert cp in (1, ecfg.tp), ("the CP stripe width must equal the attention TP group (rank encoding, the TP "
                                     "collectives of the merge and combine)", cp, ecfg.tp)
         dsa.ARENA_CP = cp  # AgentX stage 3a (every rank the same value before any region is traced)
+        dsa.set_cp_fuse(int(getattr(ecfg, "dsa_cp_fuse", 0) or 0) if cp > 1 else 0)  # issue #21 (the profile's level)
+        if ecfg.arena_tokens:  # plan 7: the served union / fused-front arena prefill kernels (none without an arena)
+            dsa.prefill_long_kernels()
         self.cp = cp
         self.layers = list(range(self.cfg.num_hidden_layers)) if ecfg.layers is None else list(ecfg.layers)
         ck = Checkpoint(self.cfg.model_dir)
@@ -669,17 +688,25 @@ class Engine:
         for L in self.layers:
             w = {"hc": mhc.shard_hc(ck, L)}
             w["attn"] = (dsa.shard_dsa if self.cfg.is_dsa(L) else kda.shard_kda)(ck, L, self.tp_rank, self.tp)
-            w["ffn"] = moe.shard_ffn(ck, L, rank, world, views=False)  # plan 14: + the prefill copy slot
+            # plan 14: + the prefill copy slot; the profile's expert scales (block / per output channel)
+            w["ffn"] = moe.shard_ffn(ck, L, rank, world, views=False, scales=ecfg.expert_scales)
             self.w[L] = C.to_device(w, self.dev)
             moe.decode_views(self.w[L]["ffn"])  # the 9 decode slots: views of the device's 10-slot stacks (no copy)
-        self.w_head = C.to_device(mhc.shard_head(ck, self.tp_rank, self.tp, self.cfg.vocab_size), self.dev)
+        w_head = mhc.shard_head(ck, self.tp_rank, self.tp, self.cfg.vocab_size)
+        self.w_head = C.to_device(w_head, self.dev)
+        # glm-8k1k-c1 plan 5: the solo form's world-sharded heads read quarter `group` of this rank's TP shard (a copy,
+        # +39.6 MB; `r_head_world`, `spec._mtp_pass`)
+        hw = bool(ecfg.mtp_k and ecfg.head_world_on)
+        self.w_head_q = C.to_device(mhc.head_quarter(w_head, self.group, self.dp), self.dev) if hw else None
+        del w_head
         self.wm, self.mpools = None, ()
         if ecfg.mtp_k:  # gpu-mtp plan 4: the MTP layer (checkpoint layers.45) and its DSA caches (engine/spec.py)
             assert ecfg.mtp_k in (1, 3), ("MTP k: the KDA chain kernels serve k = 1 (pairs) and k = 3 (chains of 4)", ecfg.mtp_k)
             from . import spec
 
             spec.load(self, ck)
-        self.weight_bytes = _tree_bytes(self.w) + _tree_bytes(self.w_head) + _tree_bytes(self.wm)
+        self.weight_bytes = (_tree_bytes(self.w) + _tree_bytes(self.w_head) + _tree_bytes(self.wm)
+                             + _tree_bytes(self.w_head_q))
         self.log(f"weights loaded in {time.time() - t0:.0f} s ({self.weight_bytes / 1e9:.2f} GB on device)")
         self.pool_bytes = None
         if not defer_pools:
@@ -783,15 +810,19 @@ class Engine:
         return {"keep_all": self._valid_rows("keep_all_decode", (B, tuple(counts)),
                                              lambda: torch.cat([torch.arange(B) < c for c in counts]))}
 
-    def _own_rows(self, T: int):
+    def _own_rows(self, T: int, C: int | None = None):
         """Plan 17: this TP rank's rows of a prefill chunk of T rows (`dsa.split_rows`, int32 [T / tp] on device,
-        uploaded once per T) for the DSA prefill front split; None when the split does not apply."""
+        uploaded once per T) for the DSA prefill front split; None when the split does not apply. C: the step's
+        context bucket (glm-agentx-uc-c32 plan 1: a small arena chunk whose bucket takes the row-packed union form,
+        `dsa.union_t_on(C)`, gets one whole 128-row block per rank, `dsa.block_dup_rows`; else the strided rows)."""
         from ..ops import dsa
 
         if not dsa.PREFILL_FRONT_SPLIT:
             return None
         if not dsa.split_ok(T, self.tp):  # AgentX stage 1b: a small arena chunk splits its front by rows (dsa.arena_forward)
             if self.ecfg.arena_tokens and self.tp > 1 and T % self.tp == 0:
+                if C is not None and dsa.union_t_on(C) and dsa.block_dup_ok(T, self.tp):  # plan 1: whole blocks
+                    return self._staged(f"own_rows{T}_blk", tuple(dsa.block_dup_rows(T, self.tp, self.tp_rank)))
                 return self._staged(f"own_rows{T}", tuple(range(self.tp_rank, T, self.tp)))
             return None
         return self._staged(f"own_rows{T}", tuple(dsa.split_rows(T, self.tp, self.tp_rank)))
@@ -917,7 +948,7 @@ class Engine:
             self._throttle(pend, hn)
             y = self._compiled("ffn_core", r_ffn_core)(hn, w, e.ffn_impl, PREFILL_OWNER_ROUTING,
                                                        _keep(meta, "keep_own", w),
-                                                       PREFILL_PART if "gate" in w["ffn"] else "fp32")
+                                                       "bf16" if "gate" in w["ffn"] else "fp32")
             self._throttle(pend, y)
             prev = (y, s2, cf2)
         streams = self._compiled("hc_post", r_hc_post)(*prev)
@@ -928,6 +959,13 @@ class Engine:
         vals, ids = self._compiled("head", r_head)(streams, self.w_head, rows)
         self._throttle(pend, vals)
         return self._compiled("combine", r_combine)(vals, ids)  # [world * n]: every rank's copy of its group's ids
+
+    def _launch_head_world(self, streams, pend: deque):
+        """glm-8k1k-c1 plan 5: `_launch_head` over every row of the bucket in the world-sharded form (the solo verify,
+        `EngineConfig.head_world_on`): the same [world * B] ids, bit for bit. Kept two regions as `_launch_head`."""
+        packed = self._compiled("head_hw", r_head_world)(streams, self.w_head_q)
+        self._throttle(pend, packed)
+        return self._compiled("combine_hw", r_combine_world)(packed, self.dp, self.tp)
 
     def collect(self, h: StepHandle) -> list:
         """Read a launched step's ids back. Prefill: per group the greedy token after its chunk (None = idle group);
@@ -961,7 +999,7 @@ class Engine:
             assert start % 4 == 0 and base % (2048 * self.cp) == 0, (start, base, self.cp)
             meta["base"] = self._i32([self.abase(base)])
         meta.update(self._prefill_keep(T, [len(it.ids) if it else 0 for it in items]))
-        meta["own_rows"] = self._own_rows(T)
+        meta["own_rows"] = self._own_rows(T, Cb)
         rows = self._i32([max(n - 1, 0)])
         pend = _Pend()
         pend.lag = PREFILL_LAG

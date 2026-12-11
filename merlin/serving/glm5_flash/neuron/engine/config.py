@@ -49,6 +49,10 @@ class EngineConfig:
     # CP-striped arena"). arena_tokens stays the PHYSICAL arena per rank; the scheduler addresses arena_cp x
     # arena_tokens logical tokens per DP group, extents aligned to arena_cp x dsa.ARENA_PAGE.
     arena_cp: int = 1
+    # issue #21: the CP decode site fusion level on a striped arena (dsa.CP_FUSE, set by the Engine beside ARENA_CP;
+    # Profile.dsa_cp_fuse): 0 the unfused site; 1 / 2 fold its torch glue (2: also the indexer scores) into its kernels
+    # on one-request sites (ops/dsa.md "CP decode site fusion")
+    dsa_cp_fuse: int = 0
     # AgentX stage 0 (j17): a prefill step whose deepest chunk start + the full chunk (max(prefill_buckets)) passes
     # this position runs the small chunk (min(prefill_buckets) rows) at the top context bucket; every other step the
     # full chunk at its own bucket (0: the plain bucket rule). The long-context prefill DSA region's scratch is
@@ -74,6 +78,21 @@ class EngineConfig:
     # the step's context bucket is >= small_from_ctx (below it the full chunk is cheap); warmed at every such bucket.
     small_prefill: tuple[int, ...] = ()
     small_from_ctx: int = 32768
+    # The routed experts' FP8 weight scales (`moe.shard_ffn` scales): "block" (the checkpoint's 128x128 block scales) or
+    # "channel" (i15-gpu plan 1: re-encoded at load to one fp32 scale per output channel; the per-channel prefill /
+    # decode kernels). Every MoE shard of the engine, the MTP layer's included, is built with it.
+    expert_scales: str = "block"
+    # glm-8k1k-c1 plan 5: the solo form (spec_solo_rows) runs the iteration's vocab heads world-sharded (the verify head
+    # and the k MTP passes' draft heads: every rank computes every DP group's rows over a 1/dp quarter of its TP vocab
+    # shard, `mhc.head_quarter`). Bitwise the full form's TP heads (device probe j25); the full form keeps them (the
+    # determinism_spec solo_vs_full A/B control). `head_world_on`.
+    head_world: bool = False
+
+    @property
+    def head_world_on(self) -> bool:
+        """glm-8k1k-c1 plan 5: the engine loads and the solo form runs the world-sharded heads (head_world with MTP, a
+        solo bucket and more than one DP group)."""
+        return bool(self.head_world and self.spec_solo_rows and self.world // self.tp > 1)
 
     @property
     def spec_n(self) -> int:
