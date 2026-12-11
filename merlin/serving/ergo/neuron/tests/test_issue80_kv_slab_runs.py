@@ -83,3 +83,32 @@ def test_put_get_equal_the_index_form(seed, monkeypatch):
         for ca, cb in zip(on.chunks, off.chunks):
             for a, b in zip(ca, cb):
                 assert torch.equal(NO.HostArena._u8(a), NO.HostArena._u8(b))
+
+
+def test_low_first_slots_stay_consecutive_after_frees(monkeypatch):
+    """With the flag, freed slots come back smallest first: a batch after scattered frees gets ascending slots, so
+    put / get merge them into fewer runs than LIFO reuse does."""
+    def runs_after_churn(flag):
+        monkeypatch.setattr(NO, "KV_SLAB_RUNS", flag)
+        A = _arena(64, monkeypatch)
+        for i in range(64):
+            A.alloc(("a", i))
+        for i in (40, 3, 41, 4, 42, 5, 43, 6):  # scattered frees, in a scrambled order
+            A.release(("a", i))
+        A.begin_window()
+        A.release(("a", 10))  # released inside a window: free only at its end
+        got = [A.alloc(("b", k)) for k in range(8)]
+        A.end_window()
+        assert 10 not in got and len(set(got)) == 8
+        return got, len(A._runs(got))
+
+    low, n_low = runs_after_churn(True)
+    lifo, n_lifo = runs_after_churn(False)
+    assert low == [3, 4, 5, 6, 40, 41, 42, 43] and n_low == 2
+    assert n_lifo > n_low
+    monkeypatch.setattr(NO, "KV_SLAB_RUNS", True)
+    A = _arena(64, monkeypatch)
+    for i in range(5):
+        A.alloc(i)
+    A.clear()
+    assert [A.alloc(("c", k)) for k in range(5)] == [0, 1, 2, 3, 4]
