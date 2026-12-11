@@ -565,9 +565,10 @@ class HostArena:
         self.free: list = []
         self.next = 0
         self.hold: list | None = None  # slots released inside an open window (begin_window), freed at end_window
-        # ERGO_KV_SLAB_RUNS: the free slots as a min-heap (smallest first), so a batch's slots come out ascending and
-        # mostly consecutive, and put / get copy them as runs (else LIFO: the last freed slot first)
-        self.low_first = KV_SLAB_RUNS
+        # ERGO_KV_SLAB_RUNS, read once here (the one switch alloc / put / get use): the free slots as a min-heap
+        # (smallest first), so a batch's slots come out ascending and mostly consecutive, and put / get copy them as
+        # runs (else LIFO, the last freed slot first, and index_select / index_copy_ per chunk)
+        self.runs = KV_SLAB_RUNS
         self.stage: dict = {}
         for nb in buckets:
             self.staging(nb)
@@ -586,7 +587,7 @@ class HostArena:
         self.hold = []
 
     def end_window(self) -> None:
-        if self.low_first:
+        if self.runs:
             for s_ in self.hold or ():
                 heapq.heappush(self.free, s_)
         else:
@@ -596,7 +597,7 @@ class HostArena:
     def _drop(self, s_: int) -> None:
         if self.hold is not None:
             self.hold.append(s_)
-        elif self.low_first:
+        elif self.runs:
             heapq.heappush(self.free, s_)
         else:
             self.free.append(s_)
@@ -605,7 +606,7 @@ class HostArena:
         old = self.slot.pop(hid, None)
         if old is not None:
             self._drop(old)
-        s_ = (heapq.heappop(self.free) if self.low_first else self.free.pop()) if self.free else self.next
+        s_ = (heapq.heappop(self.free) if self.runs else self.free.pop()) if self.free else self.next
         if s_ == self.next:
             self.next += 1
         while s_ // self.CH >= len(self.chunks):
@@ -623,7 +624,7 @@ class HostArena:
 
     def clear(self) -> None:
         self.slot.clear()
-        self.free = list(range(self.next)) if self.low_first else list(range(self.next))[::-1]  # (ascending: a heap)
+        self.free = list(range(self.next)) if self.runs else list(range(self.next))[::-1]  # (ascending: a heap)
 
     def _groups(self, slots):
         """{chunk: (batch row index [k * PAGE], chunk row index [k * PAGE])} in batch order."""
@@ -649,7 +650,7 @@ class HostArena:
         return out
 
     def put(self, slots, stg) -> None:
-        if KV_SLAB_RUNS:
+        if self.runs:
             for c, o, j, k in self._runs(slots):
                 for jp, st in enumerate(stg):
                     self._u8(self.chunks[c][jp])[:, o * PAGE:(o + k) * PAGE].copy_(self._u8(st)[:, j * PAGE:(j + k) * PAGE])
@@ -659,7 +660,7 @@ class HostArena:
                 self._u8(self.chunks[c][jp]).index_copy_(1, ri, self._u8(st).index_select(1, bi))
 
     def get(self, slots, stg) -> None:
-        if KV_SLAB_RUNS:
+        if self.runs:
             for c, o, j, k in self._runs(slots):
                 for jp, st in enumerate(stg):
                     self._u8(st)[:, j * PAGE:(j + k) * PAGE].copy_(self._u8(self.chunks[c][jp])[:, o * PAGE:(o + k) * PAGE])

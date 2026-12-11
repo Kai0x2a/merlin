@@ -44,7 +44,8 @@ def test_runs_merge_consecutive_slots_in_a_chunk(monkeypatch):
 
 @pytest.mark.parametrize("seed", range(6))
 def test_put_get_equal_the_index_form(seed, monkeypatch):
-    """The same random spill / fill stream through two arenas (flag on / off): identical chunks after every put,
+    """The same random spill / fill stream through two arenas, both built with the flag on (the same smallest-first
+    slots); `off` copies in the index form (its `runs` cleared around put / get): identical chunks after every put,
     identical staging after every get."""
     rnd = random.Random(seed)
     g = torch.Generator().manual_seed(seed)
@@ -57,15 +58,16 @@ def test_put_get_equal_the_index_form(seed, monkeypatch):
             pick = [rnd.choice(hids) for _ in range(nb)]
             outs = []
             for A, flag in ((on, True), (off, False)):
-                monkeypatch.setattr(NO, "KV_SLAB_RUNS", flag)
                 stg = [torch.zeros((sh[0], nb * sh[1]) + tuple(sh[2:]), dtype=torch.uint8).view(dt) if dt == torch.float8_e4m3fn
                        else torch.zeros((sh[0], nb * sh[1]) + tuple(sh[2:]), dtype=dt) for sh, dt in PER_PAGE]
+                A.runs = flag
                 A.get([A.slot[h] for h in pick], stg)
+                A.runs = True
                 outs.append(stg)
             for a, b in zip(*outs):
                 assert torch.equal(NO.HostArena._u8(a), NO.HostArena._u8(b))
             continue
-        new = [("h", step, k) for k in range(nb)]  # a spill of nb pages (hids freed and reused, LIFO slots)
+        new = [("h", step, k) for k in range(nb)]  # a spill of nb pages (hids freed and reused)
         if hids and rnd.random() < 0.5:
             for h in rnd.sample(hids, min(len(hids), rnd.randint(1, 4))):
                 hids.remove(h)
@@ -76,8 +78,10 @@ def test_put_get_equal_the_index_form(seed, monkeypatch):
         for t in stg:
             _fill_random(t, g)
         for A, flag in ((on, True), (off, False)):
-            monkeypatch.setattr(NO, "KV_SLAB_RUNS", flag)
-            A.put([A.alloc(h) for h in new], stg)
+            sl = [A.alloc(h) for h in new]
+            A.runs = flag
+            A.put(sl, stg)
+            A.runs = True
         hids += new
         assert on.slot == off.slot and len(on.chunks) == len(off.chunks)
         for ca, cb in zip(on.chunks, off.chunks):
