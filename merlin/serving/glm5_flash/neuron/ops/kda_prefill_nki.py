@@ -427,8 +427,11 @@ def kda_prefill_tkg2(y, yin, f_b, g_b, aux, ssm):
 
 
 def kda_prefill_tkg2_snap(y, yin, f_b, g_b, aux, ssm, snapc):
-    """Issue 20: `kda_prefill_tkg2` plus the state after chunk `snapc` (see `kda_prefill_tkg2_bd_snap`): z and ssm_out
-    are tkg2's, ssm_snap the state a tkg2 step ending at token 64 (snapc + 1) leaves."""
+    """Issue 20: `kda_prefill_tkg2` plus the state after chunk `snapc` (a mid-step KDA snapshot at token 64 (snapc + 1),
+    without splitting the prefill step). snapc [128, 1] fp32: the chunk index, replicated per partition (data, so one
+    NEFF serves every position; < 0 or >= T / 64: none, ssm_snap = 0). Returns (z, ssm_out, ssm_snap [Hl, 128, 128]
+    fp32); z and ssm_out are tkg2's (the chunks are unchanged) and ssm_snap is bitwise the ssm_out of a tkg2 step that
+    ends at that token (one predicated VectorE copy per chunk)."""
     return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, snapc=snapc)
 
 
@@ -464,15 +467,6 @@ def kda_prefill_tkg2_bd(y, yin, f_b, g_b, aux, ssm):
     the rounds save); reading head 1's blocks in place from partitions 64-127 (BD_UNSTACK "direct"): 1267.8; writing
     them in place too (BD_STACK "direct"; the L copies on GpSimd, BD_ENG; VectorE 1219.5, ScalarE 1220.1): 1213.1."""
     return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, vec_scale=True, bd_inv=True)
-
-
-def kda_prefill_tkg2_bd_snap(y, yin, f_b, g_b, aux, ssm, snapc):
-    """Issue 20 (prototype): `kda_prefill_tkg2_bd` plus the state after chunk `snapc` (a mid-step KDA snapshot at
-    token 64 (snapc + 1), without splitting the prefill step). snapc [128, 1] fp32: the chunk index, replicated per
-    partition (data, so one NEFF serves every position; < 0 or >= T / 64: none, ssm_snap = 0). Returns
-    (z, ssm_out, ssm_snap [Hl, 128, 128] fp32); z and ssm_out are the plain kernel's (the chunks are unchanged) and
-    ssm_snap is bitwise the ssm_out of a step that ends at that token (one predicated VectorE copy per chunk)."""
-    return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, vec_scale=True, bd_inv=True, snapc=snapc)
 
 
 BD_STACK = "direct"  # issue 18 bd_inv: the pair operands by [I | I] matmuls + masks ("pe") or written in place ("direct")

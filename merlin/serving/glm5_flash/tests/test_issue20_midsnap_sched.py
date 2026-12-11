@@ -1,4 +1,4 @@
-"""Issue 20 (opt-in, EngineConfig.kda_midsnap / GLM_KDA_MIDSNAP=1): KDA snapshots inside a prefill chunk. The scheduler
+"""Issue 20 (opt-in, Profile.kda_midsnap -> EngineConfig.kda_midsnap): KDA snapshots inside a prefill chunk. The scheduler
 no longer splits a chunk at a snapshot position; the chunk carries the offset (`PrefillChunk.snap`), its kernel writes
 the state there to the KDA pools' staging row (`EngineConfig.kda_stage`) and a ("snap", kda_stage, idx) op copies it
 out. The stub engine models the staging row (the state of the chunk's first `snap` tokens; "dirty" after a chunk
@@ -122,21 +122,22 @@ def test_random_sessions_midsnap(midsnap, seed):
 
 
 def test_settings(monkeypatch):
+    """Profile.kda_midsnap is the only switch: EngineConfig.kda_midsnap follows it (with prefix reuse only), no served
+    profile sets it, and the snapshot alignment defaults to 64 with it on."""
     prof = S.PROFILES["AGENTX_UC_C32"]
     monkeypatch.delenv("GLM_SNAP_ALIGN", raising=False)
-    monkeypatch.delenv("GLM_KDA_MIDSNAP", raising=False)
+    monkeypatch.delenv("GLM_PREFIX_CACHE", raising=False)
+    assert not any(p.kda_midsnap for p in S.PROFILES.values())
     e = S.engine_config(prof=prof)
     assert not e.kda_midsnap and S.prefix_config(e, prof)["align"] == S.SNAP_ALIGN_DEFAULT
-    monkeypatch.setenv("GLM_KDA_MIDSNAP", "1")
-    e = S.engine_config(prof=prof)
-    assert e.kda_midsnap and e.kda_stage == e.kda_slots and S.prefix_config(e, prof)["align"] == 64
+    on = dataclasses.replace(prof, kda_midsnap=True)
+    e = S.engine_config(prof=on)
+    assert e.kda_midsnap and e.kda_stage == e.kda_slots and S.prefix_config(e, on)["align"] == 64
     monkeypatch.setenv("GLM_SNAP_ALIGN", "128")
-    assert S.prefix_config(e, prof)["align"] == 128
+    assert S.prefix_config(e, on)["align"] == 128
     monkeypatch.delenv("GLM_SNAP_ALIGN")
-    monkeypatch.setenv("GLM_KDA_MIDSNAP", "0")
-    assert not S.engine_config(prof=dataclasses.replace(prof, kda_midsnap=True)).kda_midsnap
-    monkeypatch.delenv("GLM_KDA_MIDSNAP")
-    assert S.engine_config(prof=dataclasses.replace(prof, kda_midsnap=True)).kda_midsnap
+    monkeypatch.setenv("GLM_PREFIX_CACHE", "0")  # no prefix reuse: no mid-chunk snapshots either
+    assert not S.engine_config(prof=on).kda_midsnap
 
 
 def test_engine_region_writes_staging_row(monkeypatch):

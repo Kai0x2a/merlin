@@ -340,8 +340,9 @@ def _make_prefill_kernel(name: str = PREFILL_KERNEL):
 _PREFILL_K = _make_prefill_kernel()
 # Issue 20: the served kernel's form with the mid-chunk snapshot output (`kda_prefill(..., snap=)`): the same math as
 # PREFILL_KERNEL, so a chunk with a snapshot is bitwise the plain chunk and the snapshot bitwise a split step's state
-# (device, one LNC2 core, T 2048, tkg2_bd: 1221.5 vs 1213.2 us). A served kernel without a _snap form: no snap.
-SNAP_KERNELS = {"kda_prefill_tkg2": "kda_prefill_tkg2_snap", "kda_prefill_tkg2_bd": "kda_prefill_tkg2_bd_snap"}
+# (device, one LNC2 core, T 2048, measured on the tkg2_bd form: 1221.5 vs 1213.2 us). A served kernel without a _snap
+# form: no snap.
+SNAP_KERNELS = {"kda_prefill_tkg2": "kda_prefill_tkg2_snap"}
 PREFILL_SNAP_KERNEL = SNAP_KERNELS.get(PREFILL_KERNEL)
 _PREFILL_K_SNAP = _make_prefill_kernel(PREFILL_SNAP_KERNEL) if PREFILL_SNAP_KERNEL else None
 

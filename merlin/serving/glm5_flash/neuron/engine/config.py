@@ -69,8 +69,8 @@ class EngineConfig:
     # kda_snaps + 1 entries (entry 0 = scratch) beside its request pools (whose shapes do not change); `Engine.run_ops`
     # copies a request slot's state into an entry (snapshot) or back (restore), and copies arena pages between extents.
     kda_snaps: int = 0
-    # Issue 20 (opt-in, GLM_KDA_MIDSNAP=1): a snapshot inside a prefill chunk without splitting it. The chunk's KDA
-    # kernel also emits the state at the snapshot position (`kda_prefill_nki.kda_prefill_tkg2_bd_snap`) into a staging
+    # Issue 20 (opt-in, Profile.kda_midsnap): a snapshot inside a prefill chunk without splitting it. The chunk's KDA
+    # kernel also emits the state at the snapshot position (`kda_prefill_nki.kda_prefill_tkg2_snap`) into a staging
     # row (`kda_stage`, one extra row of every KDA pool); the scheduler's ("snap", kda_stage, idx) op copies it out.
     kda_midsnap: bool = False
     # AgentX stage 1b: small prefill row buckets (ascending; each < max(prefill_buckets)) for a step whose longest chunk
