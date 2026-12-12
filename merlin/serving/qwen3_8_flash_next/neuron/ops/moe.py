@@ -1124,20 +1124,32 @@ def fp8_self_test_routing(T: int, EL: int, expert_start: int, case: str, seed: i
     """Global top-k (weights fp32 [T, k], ids int64 [T, k]) for `fp8_routed_self_test`. "uniform": k distinct experts
     of 512 per row (uniform), softmax weights, row 0 holding at least one local expert; "none": no local expert
     (every id outside [expert_start, expert_start + E_L)); "all": every local expert used (row t takes local experts
-    (10 t + j) % E_L, j < k)."""
+    (10 t + j) % E_L, j < k); "sparse<n>": only rows 0 .. n - 1 hold a local expert, one each, all distinct (n blocks
+    in all: the gathered kernel's shortest schedules, n_iter = ceil(n / 4) trips); "padded": T / 16 uniform rows,
+    then pad rows sharing one top-k with two local experts (a short prompt padded to its prefill bucket: few experts,
+    many full blocks of the same rows)."""
     g = torch.Generator().manual_seed(seed)
+    other = torch.tensor([e for e in range(N_EXPERTS) if not expert_start <= e < expert_start + EL])
     if case == "uniform":
         tid = torch.stack([torch.randperm(N_EXPERTS, generator=g)[:TOP_K] for _ in range(T)])
         if not bool(((tid[0] >= expert_start) & (tid[0] < expert_start + EL)).any()):
             tid[0, 0] = expert_start + int(torch.randint(0, EL, (1,), generator=g))
-    elif case == "none":
-        other = torch.tensor([e for e in range(N_EXPERTS) if not expert_start <= e < expert_start + EL])
+    elif case == "none" or case.startswith("sparse"):
         tid = torch.stack([other[torch.randperm(len(other), generator=g)[:TOP_K]] for _ in range(T)])
+        if case != "none":
+            n = int(case[6:])
+            tid[:n, 0] = expert_start + (torch.arange(n) * 7 + 3) % EL
     elif case == "all":
         tid = expert_start + (torch.arange(T).view(T, 1) * TOP_K + torch.arange(TOP_K).view(1, TOP_K)) % EL
+    elif case == "padded":
+        n = max(T // 16, 1)
+        tid = torch.stack([torch.randperm(N_EXPERTS, generator=g)[:TOP_K] for _ in range(T)])
+        tid[n:] = torch.cat([expert_start + torch.tensor([5 % EL, 17 % EL]), other[:TOP_K - 2]])
     else:
         raise ValueError(case)
     tw = torch.softmax(torch.randn(T, TOP_K, generator=g), -1)
+    if case == "padded":
+        tw[n:] = tw[n]
     return tw.float(), tid.long()
 
 
@@ -1161,18 +1173,18 @@ def routed_fp8_reference(x, topk_w, topk_ids, w: dict, expert_start: int = 0):
 def fp8_routed_self_test(w: dict, device, rows=(1, 16, 128, 2048), routed: str = "fp8", run=None, log=print,
                          tol: float = 2e-2) -> list:
     """Device startup check of the FP8-native routed impl `routed` (default "fp8": `routed_active_fp8` at decode,
-    `routed_fp8_grouped` at prefill) on the rank's real layer weights `w` (FP8 w_gu / w_down + scales, int
-    expert_start), fixed random rows and the routings of `fp8_self_test_routing`, against the host fp32 reference
-    `routed_fp8_reference` on the same bytes: every row count of `rows` with uniform routing, plus T = 1 with no
-    local expert (the output must be exactly 0) and T = 16 with every local expert active, and when `rows` has
-    prefill counts (> FP8_ACTIVE_MAX_T) the largest with every local expert active (10 T / E_L rows each) and the
-    smallest with no local expert. Pass: finite, rel error
-    (Frobenius) < tol, every row with output within 5 tol, and exactly 0 on every row with no local expert. Raises
-    RuntimeError with both values on a mismatch; returns the per-case results. The reference runs on the host so
-    the test leaves nothing on the device: a device reference needs the layer dequantized either in-graph (a NEFF
-    whose 0.63 GB scratch sizes the shared scratchpad for the process's life) or as region inputs (the compiled
-    region keeps its inputs, 0.63 GB of tensors, j88). ``run(fn, *args)``: how to run one region (default
-    `runtime.compile` on `device`).
+    `routed_gathered_fp8` at prefill, `routed_fp8_grouped` for a prefill T off the 128-row grid) on the rank's real
+    layer weights `w` (FP8 w_gu / w_down + scales, int expert_start), fixed random rows and the routings of
+    `fp8_self_test_routing`, against the host fp32 reference `routed_fp8_reference` on the same bytes: every row count
+    of `rows` with uniform routing, plus T = 1 with no local expert (the output must be exactly 0) and T = 16 with every
+    local expert active, and when `rows` has prefill counts (> FP8_ACTIVE_MAX_T) the largest with every local expert
+    active (10 T / E_L rows each) and the smallest with no local expert, the smallest with 1, 3 and 7 blocks
+    (`fp8_self_test_routing` "sparse<n>") and both with a padded chunk ("padded"). Pass: finite, rel error (Frobenius) <
+    tol, every row with output within 5 tol, and exactly 0 on every row with no local expert. Raises RuntimeError with
+    both values on a mismatch; returns the per-case results. The reference runs on the host so the test leaves nothing
+    on the device: a device reference needs the layer dequantized either in-graph (a NEFF whose 0.63 GB scratch sizes
+    the shared scratchpad for the process's life) or as region inputs (the compiled region keeps its inputs, 0.63 GB of
+    tensors, j88). ``run(fn, *args)``: how to run one region (default `runtime.compile` on `device`).
     """
     if run is None:
         from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
@@ -1194,6 +1206,9 @@ def fp8_routed_self_test(w: dict, device, rows=(1, 16, 128, 2048), routed: str =
     pre = [T for T in rows if T > FP8_ACTIVE_MAX_T]
     if pre:  # prefill: every local expert with many rows (several blocks each), and no local expert at all
         cases += [(max(pre), "all"), (min(pre), "none")]
+        # the gathered kernel's shortest schedules (1, 3, 7 blocks: one or two trips) and padded chunks (plan 15, j121)
+        cases += [(min(pre), "sparse1"), (min(pre), "sparse3"), (min(pre), "sparse7"),
+                  *dict.fromkeys([(min(pre), "padded"), (max(pre), "padded")])]
     out = []
     for i, (T, case) in enumerate(cases):
         t0 = time.time()
