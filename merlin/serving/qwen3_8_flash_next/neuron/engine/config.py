@@ -58,8 +58,24 @@ class EngineConfig:
     context_buckets: tuple[int, ...] = (512, 2048, 4096, 8192, 32768)
     # Pool sizes are region input shapes: keep them fixed across runs so the compile cache is reused.
     num_slots: int = 72             # GDN / PLE state slots per layer (slot 0 = scratch for padded rows)
-    num_blocks: int = 2048          # QSA paged-KV blocks of 32 tokens per layer (block 0 = NULL)
+    num_blocks: int = 2048          # QSA paged-KV blocks of 32 tokens per layer and rank (block 0 = NULL)
     pad_token: int = 0
+    # QSA cache layout: 1 = every TP rank stores its KV head's whole cache (ops/qsa.py, profiles A / B); 4 = stored
+    # once per TP group (ops/qsa_sharded.py, profile X): k/v sequence-sharded over the 4 ranks of each KV head (tp 8),
+    # the indexer keys on the same owners; num_blocks is then the LOCAL pool size per rank.
+    kv_shards: int = 1
+    # Exact on-device sampling in the target head (ops/sampling.py): top_k <= sample_k; 0 = greedy argmax only.
+    sample_k: int = 0
+    # Prefix-snapshot bank (state.py): entries per rank (= per DP group), each laid out like one GDN/PLE state slot,
+    # in separate device tensors that no forward region reads (only the slot<->bank copy regions); 0 = no bank.
+    snapshot_bank: int = 0
+    # PLE n-gram table: "device" = BF16 checkpoint rows split over the world's device ranks (in-graph gather +
+    # world collective); "host" = the FP8 checkpoint's table read from host memory once per step (engine/ple_host.py),
+    # the step's rows fed as the region input ple_emb. The checkpoint format decides which one loads (weights.py).
+    ple_table: str = "device"
+    # GDN conv state pools: "bf16" (profiles A, B, X) or "fp32" (the AgentX contract: GDN conv and recurrent state
+    # fp32; the stored values are BF16 activations either way, so the dtype changes storage only).
+    gdn_conv_dtype: str = "bf16"
 
     def __post_init__(self):
         assert self.granularity in GRANULARITIES, self.granularity
@@ -67,12 +83,50 @@ class EngineConfig:
             self.world = self.tp
         assert self.world % self.tp == 0 and self.world % self.ep == 0, (self.world, self.tp, self.ep)
         assert self.dp_mode in ("replicate", "split"), self.dp_mode
+        assert self.ple_table in ("device", "host"), self.ple_table
+        assert self.gdn_conv_dtype in ("bf16", "fp32"), self.gdn_conv_dtype
+        if self.gdn_conv_dtype != "bf16" and self.impls.get("gdn_decode") == "nki_fused2":
+            raise ValueError("gdn_decode 'nki_fused2' reads BF16 conv state pools; use gdn_conv_dtype 'bf16'")
         self.layers = tuple(self.layers)
         self.prefill_buckets = tuple(sorted(self.prefill_buckets))
         self.decode_buckets = tuple(sorted(self.decode_buckets))
         self.context_buckets = tuple(sorted(self.context_buckets))
         for c in self.context_buckets:
             assert c % 32 == 0, c
+        if self.kv_shards > 1:
+            self._check_sharded()
+        # the verify step reuses one uniform per request for its k + 1 rows: sampled MTP would bias acceptance
+        assert not (self.sample_k and self.mtp_k), "sample_k > 0 needs mtp_k == 0"
+
+    def _check_sharded(self):
+        """kv_shards > 1 (ops/qsa_sharded.py): rank r holds KV head r // 4 as shard r % 4, so the two KV heads of
+        the 16 Q heads need tp == 8 and kv_shards == 4; MTP is not supported (qsa.md "Sharded QSA cache")."""
+        from merlin.serving.qwen3_8_flash_next.neuron.ops.qsa_sharded import KV_SHARDS
+
+        if (self.kv_shards, self.tp) != (KV_SHARDS, 2 * KV_SHARDS):
+            raise ValueError(f"kv_shards={self.kv_shards} at tp={self.tp}: the sharded QSA cache splits each of the "
+                             f"2 KV heads over {KV_SHARDS} ranks, so it needs kv_shards={KV_SHARDS} and "
+                             f"tp={2 * KV_SHARDS}")
+        if self.mtp_k:
+            raise ValueError("kv_shards > 1 needs mtp_k == 0 (no sharded MTP QSA pool, see qsa.md)")
+        for c in self.context_buckets:
+            if c % (32 * self.kv_shards):
+                raise ValueError(f"context bucket {c}: kv_shards={self.kv_shards} needs a multiple of "
+                                 f"{32 * self.kv_shards} tokens (one block per shard)")
+        for t in self.prefill_buckets:
+            if t % 128:
+                raise ValueError(f"prefill bucket {t}: the sharded masked-attention kernel takes 128-row tiles")
+        imp = self.impls
+        if imp.get("qsa_select") not in ("nki", "torch"):
+            raise ValueError(f"qsa_select={imp.get('qsa_select')!r} with kv_shards > 1: the unsharded kernels need a "
+                             "whole KV head's cache per rank, but each rank holds 1/4 of it; use 'nki' or 'torch'")
+        if imp.get("qsa_prefill_attn") not in ("auto", "torch"):
+            raise ValueError(f"qsa_prefill_attn={imp.get('qsa_prefill_attn')!r} with kv_shards > 1: the unsharded "
+                             "prefill backs need a whole KV head's cache per rank, but each rank holds 1/4 of it; "
+                             "use 'auto' (sharded NKI masked kernel) or 'torch' (its reference)")
+        if imp.get("qsa_decode_attn") != "torch_sparse":
+            raise ValueError(f"qsa_decode_attn={imp.get('qsa_decode_attn')!r} with kv_shards > 1: the sharded decode "
+                             "back has one implementation (gathered selected slots); keep 'torch_sparse'")
 
     @property
     def dp(self) -> int:
@@ -89,7 +143,8 @@ class EngineConfig:
     def layout(self) -> dict:
         return dict(world=self.world, tp=self.tp, dp=self.dp, dp_mode=self.dp_mode, ep=self.ep,
                     moe_dispatch=self.moe_dispatch, tp_collective=self.tp_collective,
-                    moe_tp=self.world // self.ep, head="vocab/tp", ple_table=f"rows/{self.world}", hc="replicated")
+                    moe_tp=self.world // self.ep, head="vocab/tp", hc="replicated",
+                    ple_table="host" if self.ple_table == "host" else f"rows/{self.world}")
 
     @property
     def max_pos(self) -> int:

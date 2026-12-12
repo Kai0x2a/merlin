@@ -8,6 +8,9 @@ Device weight layout (built once by `shard_moe_weights`, consumed by every impl,
     gate       [E, H]            router (replicated on every rank)
     w_gu       [E_L, H, 2, I_l]  routed gate/up (gate = [:, :, 0], up = [:, :, 1]); nkilib moe_tkg/moe_cte layout
     w_down     [E_L, I_l, H]     routed down
+FP8 checkpoint (`shard_experts_fp8`): w_gu / w_down hold the same layout in FP8 (Trainium e4m3, ops/fp8.py) plus
+    w_gu_s [E_L, H/128, 2, I_l/128] and w_down_s [E_L, I_l/128, H/128] BF16 block scales; `moe_block` dequantizes
+    them to BF16 in-graph (`expert_weights`) and every routed impl runs on the BF16 weights.
     sh_gate    [H, I_s], sh_up [H, I_s], sh_down [I_s, H], sh_gate_w [1, H]   shared expert
     expert_start (int)           first global expert id owned by this rank (E_L = E / ep)
 
@@ -19,11 +22,14 @@ rank's partial sum over its local experts and its intermediate slice. See `shard
 from __future__ import annotations
 
 import math
+import time
 from types import SimpleNamespace
 from typing import Callable
 
 import torch
 import torch.nn.functional as F
+
+from merlin.serving.qwen3_8_flash_next.neuron.ops import fp8 as fp8_ops
 
 # vllm_neuron.functional re-exports `mlp`/`topk` as functions, shadowing the submodules whose `_can_use_*`
 # checks we call; resolve the submodules at import (importlib cannot be called inside a dynamo trace).
@@ -126,10 +132,74 @@ def shard_moe_weights(weights: dict, rank: int, size: int, ep: int = 1, shared: 
     return out
 
 
+def shard_experts_fp8(gu, dn, tp_rank: int = 0, tp: int = 1) -> dict:
+    """Routed part of `shard_moe_weights` for FP8 experts (weights.Fp8Experts: e4m3fn bytes + weight_scale_inv
+    blocks). gu.w [E_L, 2I, H] (gate rows first), gu.s [E_L, 2I/128, H/128]; dn.w [E_L, H, I], dn.s [E_L, H/128,
+    I/128] -> {w_gu [E_L, H, 2, I_l], w_down [E_L, I_l, H]} FP8 in Trainium's e4m3 re-encoding and their BF16 block
+    scales {w_gu_s [E_L, H/128, 2, I_l/128], w_down_s [E_L, I_l/128, H/128]} (I_l = I / tp, a multiple of 128 so a
+    shard keeps whole scale blocks)."""
+    B = fp8_ops.BLOCK
+    EL, two_i, H = gu.w.shape
+    I = two_i // 2
+    Il = I // tp
+    if I % tp or Il % B:
+        raise ValueError(f"FP8 experts: intermediate {I} / tp {tp} = {Il} is not a multiple of {B}")
+    i0, b0, nb = tp_rank * Il, tp_rank * Il // B, Il // B
+    w_gu = gu.w.view(EL, 2, I, H)[:, :, i0: i0 + Il].permute(0, 3, 1, 2).contiguous()
+    s_gu = gu.s.view(EL, 2, I // B, H // B)[:, :, b0: b0 + nb].permute(0, 3, 1, 2).contiguous()
+    w_dn = dn.w[:, :, i0: i0 + Il].transpose(1, 2).contiguous()
+    s_dn = dn.s[:, :, b0: b0 + nb].transpose(1, 2).contiguous()
+    w_gu, s_gu = fp8_ops.to_trn_e4m3(w_gu, s_gu)
+    w_dn, s_dn = fp8_ops.to_trn_e4m3(w_dn, s_dn)
+    return {"w_gu": w_gu, "w_gu_s": s_gu, "w_down": w_dn, "w_down_s": s_dn}
+
+
 def to_device(w: dict, device, dtype=torch.bfloat16) -> dict:
-    return {
-        k: (v.to(dtype).contiguous().to(device) if isinstance(v, torch.Tensor) else v) for k, v in w.items()
-    }
+    """Tensors to `device` in `dtype`, except FP8 weights and their block scales (`*_s`), which keep their dtype."""
+    def put(k, v):
+        if v.dtype != fp8_ops.FP8 and not k.endswith("_s"):
+            v = v.to(dtype)
+        return v.contiguous().to(device)
+
+    return {k: (put(k, v) if isinstance(v, torch.Tensor) else v) for k, v in w.items()}
+
+
+def _dequant_experts(w_gu, w_gu_s, w_down, w_down_s):
+    return fp8_ops.dequant(w_gu, w_gu_s), fp8_ops.dequant(w_down, w_down_s)
+
+
+def fp8_self_test(w: dict, device, log=print):
+    """Device startup check of the in-graph FP8 expert dequantization at the run's shape (one layer's whole local
+    expert set, the rank's real bytes) against the host's computation of the same bytes: every element within one
+    BF16 rounding (the product is exact before rounding, so a correct device result is normally bitwise equal; a
+    wrong byte interpretation or scale layout is off by far more). Raises RuntimeError with both values on a
+    mismatch; logs the bitwise-equal fraction."""
+    from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
+
+    keys = ("w_gu", "w_gu_s", "w_down", "w_down_s")
+    t0 = time.time()
+    got = [t.cpu() for t in rt.compile(_dequant_experts)(*[w[k] for k in keys])]
+    want = _dequant_experts(*[w[k].cpu() for k in keys])
+    same = []
+    for name, g, h in zip(("w_gu", "w_down"), got, want):
+        gf, hf = g.float(), h.float()
+        bad = ((gf - hf).abs() > hf.abs() * 2.0 ** -7) | ~torch.isfinite(gf)
+        if bool(bad.any()):
+            idx = bad.nonzero()[:8].tolist()
+            raise RuntimeError(f"FP8 dequant self-test failed: {name} {tuple(g.shape)} differs at {int(bad.sum())} "
+                               f"elements; first {idx}: device {[g[tuple(i)].item() for i in idx]} host "
+                               f"{[h[tuple(i)].item() for i in idx]}")
+        same.append(float((g.view(torch.int16) == h.view(torch.int16)).float().mean()))
+    log(f"FP8 expert dequant self-test passed: w_gu {tuple(got[0].shape)}, w_down {tuple(got[1].shape)}, bitwise "
+        f"equal fractions {same[0]:.6f} / {same[1]:.6f} ({time.time() - t0:.0f}s)")
+
+
+def expert_weights(w: dict, dtype=torch.bfloat16):
+    """(w_gu, w_down) for the routed impls: the BF16 tensors, or the FP8 experts dequantized in-graph (the whole
+    local expert set of the layer, ops/fp8.py `dequant`)."""
+    if "w_gu_s" in w:
+        return fp8_ops.dequant(w["w_gu"], w["w_gu_s"], dtype), fp8_ops.dequant(w["w_down"], w["w_down_s"], dtype)
+    return w["w_gu"], w["w_down"]
 
 
 # --------------------------------------------------------------------------------------------- router
@@ -621,8 +691,8 @@ def routed_auto(x, topk_w, topk_ids, w_gu, w_down, expert_start=0):
     T <= E_L/6 (and <= 128): nki_tkg selective (cost ~ T*k expert loads, ~0.15 ms per token at tp 1);
     T <= 32: active (round 12: an NKI loop over only the active local experts); T <= 256: einsum_all (round 4: the
     all-expert work as two expert-layout einsums, faster than the moe_tkg all-expert kernel; see moe.md for both);
-    T <= 512: nki_tkg_all (cost ~ local weight bytes, nearly flat in T); larger: nki_cte_hybrid (round 2: active
-    blocks only instead of nki_cte's static worst-case block count; see moe.md).
+    larger: nki_cte_hybrid (round 2: active blocks only instead of nki_cte's static worst-case block count; since the
+    AgentX port also T in (256, 512], where it took 1.00 ms against nki_tkg_all's 2.88 ms at T = 512; see moe.md).
     Both decode costs scale with I_l, so the crossover depends on E_L only. Capacity-based impls (torch_onehot,
     nki_cte_cf2) are faster for some EP prefill shapes but can drop assignments, so they are not chosen here."""
     T = x.shape[0]
@@ -633,8 +703,6 @@ def routed_auto(x, topk_w, topk_ids, w_gu, w_down, expert_start=0):
         return routed_nki_tkg(x, topk_w, topk_ids, w_gu, w_down, expert_start)
     if T <= 256:
         return (routed_active if T <= 32 else routed_einsum_all)(x, topk_w, topk_ids, w_gu, w_down, expert_start)
-    if T <= 512:
-        return routed_nki_tkg_all(x, topk_w, topk_ids, w_gu, w_down, expert_start)
     return routed_nki_cte_hybrid(x, topk_w, topk_ids, w_gu, w_down, expert_start)
 
 
@@ -675,7 +743,8 @@ def moe_block(x, w: dict, router: str = "torch_topk_first", routed: str = "auto"
     tw, tid, _ = IMPLS["moe_router"][router](x, w["gate"])
     if live is not None:
         tw = tw * live[:, None]
-    out = IMPLS["routed_experts"][routed](x, tw, tid, w["w_gu"], w["w_down"], w["expert_start"]).float()
+    w_gu, w_down = expert_weights(w, x.dtype)
+    out = IMPLS["routed_experts"][routed](x, tw, tid, w_gu, w_down, w["expert_start"]).float()
     if w.get("sh_gate") is not None:
         out = out + IMPLS["shared_expert"][shared](
             x, w["sh_gate"], w["sh_up"], w["sh_down"], w["sh_gate_w"]
