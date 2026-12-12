@@ -12,9 +12,11 @@ A, B and X: the BF16 checkpoint, 2 replicas x 32 ranks, MoE EP32 with all-gather
 reduce-scatter/all-gather TP.
 AGENTX_2CHIP (`AgentXFP8Profile`, the qwen-agentx-2chip task): the FP8 checkpoint (Qwen/Qwen3.8-Flash-Next-FP8 at
 /model) on ONE replica of 2 chips = 8 ranks, attention TP8 x DP1 (both KV heads' tokens sequence-sharded over their
-chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts dequantized in-graph, the PLE n-gram table read from a
-read-only mapping of the checkpoint on the host, fp32 GDN conv state, concurrency 16, /config with the AgentX
-contract's keys (CONTRACT-agentx.md).
+chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts read as FP8 (`moe_routed=fp8`: the active
+experts only at decode, grouped dequant at prefill), the PLE n-gram table read from a read-only mapping of the
+checkpoint on the host, fp32 GDN conv state, the fused GDN decode and HC kernels (`gdn_decode=nki_fused2`,
+`hc_mix=nki_fused`; the kernel set is neuron/engine/config.py `AGENTX_2CHIP_IMPLS`), concurrency 16, /config
+with the AgentX contract's keys (CONTRACT-agentx.md).
 Cores: the replicas run on NEURON_RT_VISIBLE_CORES (a range `a-b`: rank r of replica k on core a + world k + r;
 cores 0.. when unset), `service_cores`.
 """
@@ -223,6 +225,10 @@ class AgentXFP8Profile(AgentXProfile):
     rank (twice the KV bytes per token per replica: half the context capacity) and doubles the attention / GDN
     shards per rank. MoE EP8 (64 experts per rank, moe_tp 1) with the shared expert
     split over the 8 ranks: one all-reduce of the layer's partial sums per MoE, as the attention TP all-reduce.
+    Prefill is sequence parallel (`tp_collective` "reduce_scatter_all_gather", neuron/engine/program.py
+    `seq_parallel`): each rank mixes T / 8 of a chunk's rows through the HC kernels, the mixers all-gather their
+    input and reduce-scatter their output, and the MoE all-gathers the chunk over the world and reduce-scatters its
+    partials; decode keeps the replicated all-reduce path.
 
     HBM per rank (24 GiB = 25.77 GB; ~25.4 GB allocatable, j51 failed a 40 MiB allocation at 25.43 GB): weights
     17.71 GB (FP8 experts 15.10, HyperConnections 1.26 (replicated), GDN 0.52, embed + lm_head 0.32, QSA 0.21, router
@@ -244,7 +250,12 @@ class AgentXFP8Profile(AgentXProfile):
     waits after every region releases it), for 10-15% of the prefill step. Which runtime layer keeps it is open. With
     it, the runtime holds 27 MB of tensors beyond Python's after warm-up (1.2 GB in j77 with a wait every 8).
     At C16 1,507,328 tokens hold 16 sessions of up to 94,208 tokens each (the corpus median is 89.2k input + output,
-    the mean 102k); admission queues the rest (whole-request KV reservation, agentx_scheduler.py)."""
+    the mean 102k); admission queues the rest (whole-request KV reservation, agentx_scheduler.py).
+    The routed experts are read as FP8 (`moe_routed` "fp8", AGENTX_2CHIP_IMPLS): the MoE regions' shared
+    scratchpad is <= 201 MB (prefill, 8-group dequant; 67 MB at decode), where the whole-layer dequant needed
+    0.67-1.54 GB (bench_moe_fp8.py, j81); the j90 numbers above were measured with the whole-layer dequant. The fused HC
+    kernels (`hc_mix` "nki_fused") add 0.13 GB of weights per rank for their layouts (up^T zero-padded to 384
+    rows), also not in j90's numbers."""
     model: ClassVar[str] = FP8_MODEL
 
     chips: int = 2
@@ -265,8 +276,11 @@ class AgentXFP8Profile(AgentXProfile):
         return cfg
 
     def engine_kwargs(self) -> dict:
+        # the 2-chip kernel set (neuron/engine/config.py; imported here so the profile table stays torch-free)
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import AGENTX_2CHIP_IMPLS
+
         return dict(super().engine_kwargs(), model_dir=self.model_dir, ple_table="host", gdn_conv_dtype="fp32",
-                    load_mtp=False)
+                    load_mtp=False, impls=dict(AGENTX_2CHIP_IMPLS))
 
 
 PROFILES = {
@@ -283,7 +297,8 @@ PROFILES = {
         "AGENTX_2CHIP", attn_dp=1, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(512, 1024),
         draft_tokens=0, decode_buckets=(4, 8, 16), context_buckets=(16384, 65536, 131072, 262144),
         num_blocks=11777, num_slots=24, kv_shards=4, snapshot_bank=24, sample_k=64, max_num_seqs=16,
-        moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="all_reduce", world=8, replicas=1, chips=2,
+        moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="reduce_scatter_all_gather", world=8,
+        replicas=1, chips=2,
         bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)}),
 }
 

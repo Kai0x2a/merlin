@@ -23,6 +23,16 @@ DEFAULT_IMPLS = {
     "lm_head_argmax": "torch",
 }
 
+# The 2-chip AgentX replica (TP8 / EP8: 16 decode rows and 64 local experts per rank, FP8 checkpoint, fp32 GDN
+# state; the boot profile AGENTX_2CHIP passes these):
+# - moe_routed fp8: the routed experts read their FP8 bytes directly (ops/moe.py `routed_fp8`: the active-expert FP8
+#   kernel at decode, grouped dequant at prefill) instead of dequantizing the whole layer every step; it also replaces
+#   routed_auto's EP32-tuned decode choice (nki_tkg at 2-10 rows per rank);
+# - gdn_decode nki_fused2, hc_mix nki_fused: the fused GDN decode kernel and the fused HC mix / combine+mix kernels,
+#   measured at those shapes (ops/gdn.md and ops/hyperconnection.md "2-chip TP8").
+# Each new kernel self-tests on the device at engine start.
+AGENTX_2CHIP_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused2", hc_mix="nki_fused")
+
 GRANULARITIES = ("op", "mixer", "layer", "block")
 # "block": cut only at the QSA front | back boundary (and around embed / final head when they hold no layer):
 # [embed + L0..L3 front], [L3 back .. L7 front], ..., [L47 back + final head] -> 13 regions per step; the 11 middle
@@ -47,7 +57,8 @@ class EngineConfig:
     dp_mode: str = "replicate"
     mtp_k: int = 0                  # MTP draft tokens per verify step (0 = no speculative decoding)
     load_mtp: bool = True           # load the MTP layer even at k = 0 (same target graphs for every k -> shared cache)
-    tp_collective: str = "all_reduce"  # split DP: "all_reduce" | "reduce_scatter_all_gather" (sequence parallel HC)
+    tp_collective: str = "all_reduce"  # "all_reduce" | "reduce_scatter_all_gather": sequence-parallel HC under split
+    #                                    DP, and in the prefill of one TP group (world == tp; program.seq_parallel)
     moe_dispatch: str = "all_gather"  # split DP: "all_gather" (gather tokens, reduce-scatter partials) | "all_to_all"
     moe_a2a_cf: float = 0.0         # all_to_all capacity: 0 = S rows per destination (exact); cf > 0: min(S, ceil(cf*S*k/world)) (drops tokens: cf=2 dropped real-routing tokens at S=16)
     exec_barrier: bool = False      # NRT per-execution barrier (NEURON_RT_DISABLE_EXECUTION_BARRIER=1 when False)
@@ -84,9 +95,7 @@ class EngineConfig:
         assert self.world % self.tp == 0 and self.world % self.ep == 0, (self.world, self.tp, self.ep)
         assert self.dp_mode in ("replicate", "split"), self.dp_mode
         assert self.ple_table in ("device", "host"), self.ple_table
-        assert self.gdn_conv_dtype in ("bf16", "fp32"), self.gdn_conv_dtype
-        if self.gdn_conv_dtype != "bf16" and self.impls.get("gdn_decode") == "nki_fused2":
-            raise ValueError("gdn_decode 'nki_fused2' reads BF16 conv state pools; use gdn_conv_dtype 'bf16'")
+        assert self.gdn_conv_dtype in ("bf16", "fp32"), self.gdn_conv_dtype  # nki_fused2 reads either pool dtype
         self.layers = tuple(self.layers)
         self.prefill_buckets = tuple(sorted(self.prefill_buckets))
         self.decode_buckets = tuple(sorted(self.decode_buckets))
