@@ -33,8 +33,9 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
 
 from . import program as prog
 from .config import EngineConfig, pick_bucket
+from .host_kv import HOST_KV_KINDS, HostKV
 from .ple_host import HostNgramTable
-from .state import Request, StateManager, bank_to_slot, copy_slot, slot_to_bank
+from .state import BLOCK, Request, StateManager, bank_to_slot, copy_slot, slot_to_bank
 from .weights import load_rank_weights
 
 I64, I32 = torch.int64, torch.int32
@@ -133,6 +134,15 @@ class Engine:
             conv = next(p for k, p in self.state.pools.items() if k.startswith("gdn_conv."))
             gdn_ops.fused2_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, B=max(ecfg.decode_buckets),
                                      L=ecfg.mtp_k + 1, conv_dtype=conv.dtype, log=log)
+        self.qsa_decode_self_test = None
+        if ecfg.sharded_decode_kernels:  # new kernels: device self-test at the largest decode shape before serving
+            # on one QSA layer's own (still empty) pools: the engine's pool shape and no test pools left allocated
+            # (compiled regions keep their inputs alive); rows >= 9 for the self-test's special rows
+            pools = next(p for k, p in self.state.pools.items() if k.startswith("qsa_cache."))
+            rows = min(qsa_sh.DECODE_KERNEL_ROWS, max(16, max(ecfg.decode_buckets)))
+            self.qsa_decode_self_test = qsa_sh.decode_self_test(
+                self.dev, ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO), rows=rows, compile_fn=rt.compile, log=log,
+                cache=pools)
         env = {"w.head": prog.tensors_only(W["head"]), "w.final_hc": prog.tensors_only(W["final_hc"])}
         layers = dict(W["layers"])
         if "mtp" in W:
@@ -182,6 +192,16 @@ class Engine:
         self._to_bank = rt.compile(slot_to_bank) if self._bank_pools else None
         self._from_bank = rt.compile(bank_to_slot) if self._bank_pools else None
         self._dbg = rt.compile(_debug_logits)
+        # host-DRAM KV tier (host_kv.py): this rank's own shard of spilled blocks and its slice of spilled states
+        self.host = None
+        if ecfg.host_kv_bytes:
+            caches = {k: p for k, p in self.state.pools.items() if k.startswith("qsa_cache.")}
+            for k, c in caches.items():  # every block-indexed pool row must move with its block
+                assert set(c) == set(HOST_KV_KINDS), f"{k}: pool kinds {sorted(c)}, the host tier spills {HOST_KV_KINDS}"
+            kv = [caches[k][kind] for k in sorted(caches) for kind in HOST_KV_KINDS]
+            self.host = HostKV(kv, slot_pools, self._bank_pools, shard=self.kv_shard, shards=self.kv_shards,
+                               budget_bytes=ecfg.host_kv_bytes, device=self.dev, compile_fn=rt.compile,
+                               wait_fn=rt.wait, log=log)
         # wait on the latest output every this many regions (NRT's 63-execution queue cap), then drop the outputs
         # no later region reads (prog.run_region_list). Prefill waits after every region: with a wait every 2+
         # regions the runtime keeps ~0.95 MB per chunk token allocated after the step (1.95 GB at T=2048, reused by
@@ -201,8 +221,9 @@ class Engine:
         self.kv_pool_bytes = self.state.kv_pool_bytes()
         self.bank_bytes = self.state.bank_bytes()
         log(f"[rank {rank}] engine ready ({time.time() - t0:.0f}s): layout {ecfg.layout()} granularity "
-            f"{ecfg.granularity} weights {self.weight_bytes / 2**30:.2f} GiB pools {self.pool_bytes / 2**30:.2f} GiB "
-            f"snapshot bank {self.bank_bytes / 2**30:.3f} GiB")
+            f"{ecfg.granularity} (decode {ecfg.granularity_for('decode')}) weights {self.weight_bytes / 2**30:.2f} "
+            f"GiB pools {self.pool_bytes / 2**30:.2f} GiB snapshot bank {self.bank_bytes / 2**30:.3f} GiB host tier "
+            f"{(self.host.cap_units * self.host.unit_bytes / 2**30) if self.host else 0:.2f} GiB")
 
     # ------------------------------------------------------------------ regions
     def stage_list(self, key):
@@ -220,7 +241,9 @@ class Engine:
         return ("next_ids", self.hidden) if "mtp" in self.weights else ("next_ids",)
 
     def regions(self, key, granularity=None):
-        g = granularity or self.ecfg.granularity
+        """The compiled region list of forward `key` at `granularity` (default: the phase's, EngineConfig
+        .granularity_for)."""
+        g = granularity or self.ecfg.granularity_for(key[0])
         ck = (g, key)
         if ck not in self._region_cache:
             tmpl = self._templates.setdefault(ck, {})
@@ -229,8 +252,10 @@ class Engine:
             self._release[ck] = prog.release_schedule(regs, self.final_outputs(key))
         return self._region_cache[ck]
 
-    def set_granularity(self, granularity: str):
+    def set_granularity(self, granularity: str, decode: str | None = None):
+        """Every forward at `granularity`, or decode-like forwards at `decode` when given."""
         self.ecfg.granularity = granularity
+        self.ecfg.decode_granularity = decode
 
     def run_regions(self, key, inputs: dict, keep: bool = False) -> dict:
         """One forward of `key` on `inputs`: the env of weights, pools, inputs, the final outputs and the outputs
@@ -251,8 +276,9 @@ class Engine:
         self._keep = inputs  # host->device input copies stay referenced until the next step
         tl = self.timing
         t_all = time.perf_counter()
-        regs = self.regions(key)
-        release = None if keep or _DEBUG_DUMP else self._release[(self.ecfg.granularity, key)]
+        g = self.ecfg.granularity_for(key[0])  # decode at block granularity: 13 regions, no mid-step wait
+        regs = self.regions(key, g)
+        release = None if keep or _DEBUG_DUMP else self._release[(g, key)]
         every = self.prefill_sync_every if key[0] in ("prefill", "mtp_prefill") else self.sync_every
 
         def hook(k, r, ms):
@@ -264,7 +290,7 @@ class Engine:
 
         n_coll = prog.run_region_list(regs, env, every, rt.wait, release,
                                       protect=self.static_env.keys() | inputs.keys(), hook=hook)
-        self._fwd = dict(phase=key[0], L=key[1], n_regions=len(regs), n_coll_regions=n_coll,
+        self._fwd = dict(phase=key[0], L=key[1], granularity=g, n_regions=len(regs), n_coll_regions=n_coll,
                          launch_ms=(time.perf_counter() - t_all) * 1e3)
         return env
 
@@ -374,6 +400,73 @@ class Engine:
             rt.wait(self._to_bank_launch(0, 0))
             rt.wait(self._from_bank_launch(0, 0))
             self.launches += 2
+
+    # ------------------------------------------------------------------ host-DRAM KV tier (host_kv.py)
+    def host_layout(self) -> dict | None:
+        """The host tier's per-rank units (service HostTier budget), None when off."""
+        return None if self.host is None else dict(self.host.layout(), shards=self.kv_shards)
+
+    def host_spill(self, group: int, pairs, state=None):
+        """Device -> host before the scheduler releases them: pairs [(global block, hb)]; state (handle, hs), the
+        handle a state slot or a snapshot-bank entry. Only the group's ranks copy (each its own shard / slice)."""
+        if group != self.own:
+            return
+        if state is not None:
+            h, hs = state
+            bank = self.state.allocs[group].is_bank(h)
+            state = (h - self.ecfg.num_slots if bank else h, hs)
+        else:
+            bank = False
+        t = time.perf_counter()
+        self.host.spill(pairs, state, bank=bank)
+        self.launches += 1
+        if self.rank == 0:
+            st = self.host.stats
+            self.log(f"host tier spill: {len(pairs)} blocks{' + state' if state is not None else ''} in "
+                     f"{1e3 * (time.perf_counter() - t):.1f} ms (rank 0: {self.host.units_used} of "
+                     f"{self.host.cap_units} units, {st['spill_bytes'] / 1e9:.2f} GB spilled in {st['spill_s']:.1f} s)")
+
+    def host_free(self, group: int, hbs, hss):
+        if group == self.own:
+            self.host.free_ids(hbs, hss)
+
+    def new_request_host(self, group: int, rid: int, prefix) -> Request:
+        """A host-tier hit (prefix: .depth, .hbs host block ids of its depth // 32 blocks, .hs state id,
+        .ngram_ctx): fresh blocks for [0, depth) and a fresh slot, filled bit-exactly from the host (no slot reset:
+        the fill writes every state pool row of the slot)."""
+        d = prefix.depth
+        assert d % BLOCK == 0 and d > 0 and len(prefix.hbs) == d // BLOCK, (d, len(prefix.hbs))
+        a = self.state.allocs[group]
+        r = a.new_request(rid)
+        a.ensure_blocks(r, d)
+        r.seq_len = d
+        k = self.cfg.ngram_size - 1
+        r.ngram_ctx = ([self.cfg.eos_token_id] * k + list(prefix.ngram_ctx))[-k:]
+        if group == self.own:
+            t = time.perf_counter()
+            self.host.fill(list(zip(prefix.hbs, r.blocks)), (prefix.hs, r.slot))
+            self.launches += 1
+            if self.rank == 0:
+                st = self.host.stats
+                self.log(f"host tier restore: {d} tokens in {1e3 * (time.perf_counter() - t):.1f} ms (rank 0: "
+                         f"{st['fill_bytes'] / 1e9:.2f} GB filled in {st['fill_s']:.1f} s)")
+        return r
+
+    def warm_host(self):
+        """Load the host tier's gather / scatter regions and self-test them at their shapes (random bytes through
+        both directions on blocks and state rows no request holds; raises on a mismatch). Start-up only."""
+        if self.host is None:
+            return None
+        a = self.state.allocs[self.own]
+        assert not a.requests and a.free_counts() == [self.ecfg.num_blocks - 1] * self.kv_shards, \
+            "the host tier self-test runs before any request"
+        C = self.host.chunk
+        free_local = list(range(1, 2 * C + 1))
+        bank = 0 if self._bank_pools else None
+        out = self.host.self_test(free_local, (1, 2), bank,
+                                  to_bank=(lambda s, e: self._to_bank_launch(s, e)) if bank is not None else None)
+        self.log(f"[rank {self.rank}] host tier self-test passed: {self.host.layout()} {out}")
+        return out
 
     def kv_layout(self) -> dict:
         S = self.kv_shards

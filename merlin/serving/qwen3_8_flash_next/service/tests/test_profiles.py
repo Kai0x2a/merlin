@@ -111,13 +111,19 @@ def test_agentx_2chip_engine_config():
     assert (d["world"], d["tp"], d["ep"], d["kv_shards"], d["mtp_k"], d["load_mtp"]) == (8, 8, 8, 4, 0, False)
     assert (d["model_dir"], d["ple_table"], d["gdn_conv_dtype"], d["sample_k"]) == ("/model", "host", "fp32", 64)
     assert d["layers"] == tuple(range(48)) and d["num_blocks"] == 11777
+    # the host KV tier: 8 ranks x 8 GiB = 69 GB of the 150 GB private budget (plan 8's rule: other private ~51 GB)
+    assert d["host_kv_bytes"] == 8 << 30
     assert P.max_chunk_at(131072) == 1024 and P.max_chunk_at(262144) == 512
     # the 2-chip kernel set: FP8-native routed experts, the fused GDN decode kernel on the fp32 conv pools and the
     # fused HC kernels, every other op at its default
     from merlin.serving.qwen3_8_flash_next.neuron.engine.config import AGENTX_2CHIP_IMPLS, DEFAULT_IMPLS
 
     assert d["impls"] == AGENTX_2CHIP_IMPLS == dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused2",
-                                                   hc_mix="nki_fused")
+                                                   hc_mix="nki_fused", qsa_decode_select="radix",
+                                                   qsa_decode_scores="nki", qsa_decode_attn="nki")
+    # the sharded QSA decode kernels are on for this profile only (self-tested at engine start)
+    assert EngineConfig(**P.engine_kwargs()).sharded_decode_kernels
+    assert not any(EngineConfig(**p.engine_kwargs()).sharded_decode_kernels for p in (A, B, X))
     # sequence-parallel prefill (one TP group of 8), replicated decode
     from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
 
@@ -130,6 +136,24 @@ def test_agentx_2chip_engine_config():
     assert check_engine_report(P, info) == []
     assert check_engine_report(P, dict(info, config=dict(d, load_mtp=True)))
     assert check_engine_report(X, dict(config=EngineConfig(**X.engine_kwargs()).to_dict(), n_groups=4)) == []
+
+
+def test_agentx_2chip_decodes_at_block_granularity():
+    """Decode at block granularity, prefill at layer granularity (plan 11); /config reports both. Every other
+    profile runs every forward at its one granularity."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.service.supervisor import check_engine_report
+
+    P = PROFILES["AGENTX_2CHIP"]
+    d = EngineConfig(**P.engine_kwargs()).to_dict()
+    assert (d["granularity"], d["decode_granularity"]) == ("layer", "block")
+    e = EngineConfig(**P.engine_kwargs())
+    assert (e.granularity_for("prefill"), e.granularity_for("decode")) == ("layer", "block")
+    assert (P.config_json()["granularity"], P.config_json()["decode_granularity"]) == ("layer", "block")
+    assert check_engine_report(P, dict(config=d, n_groups=1)) == []
+    assert check_engine_report(P, dict(config=dict(d, decode_granularity=None), n_groups=1))
+    for p in (A, B, X):
+        assert p.engine_kwargs()["decode_granularity"] is None and "decode_granularity" not in p.config_json()
 
 
 def test_cores_from_neuron_rt_visible_cores():

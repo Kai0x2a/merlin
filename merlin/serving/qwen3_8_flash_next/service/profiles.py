@@ -15,8 +15,11 @@ AGENTX_2CHIP (`AgentXFP8Profile`, the qwen-agentx-2chip task): the FP8 checkpoin
 chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts read as FP8 (`moe_routed=fp8`: the active
 experts only at decode, grouped dequant at prefill), the PLE n-gram table read from a read-only mapping of the
 checkpoint on the host, fp32 GDN conv state, the fused GDN decode and HC kernels (`gdn_decode=nki_fused2`,
-`hc_mix=nki_fused`; the kernel set is neuron/engine/config.py `AGENTX_2CHIP_IMPLS`), concurrency 16, /config
-with the AgentX contract's keys (CONTRACT-agentx.md).
+`hc_mix=nki_fused`) and the sharded QSA decode kernels (the kernel set is neuron/engine/config.py
+`AGENTX_2CHIP_IMPLS`), concurrency 16, /config
+with the AgentX contract's keys (CONTRACT-agentx.md). Decode runs at block granularity (13 regions per
+step, no mid-step wait), prefill at layer granularity (62 regions, a wait after every region:
+Engine.prefill_sync_every 1).
 Cores: the replicas run on NEURON_RT_VISIBLE_CORES (a range `a-b`: rank r of replica k on core a + world k + r;
 cores 0.. when unset), `service_cores`.
 """
@@ -73,10 +76,12 @@ class Profile:
     moe_dispatch: str = "all_gather"
     tp_collective: str = "reduce_scatter_all_gather"
     granularity: str = "block"
+    decode_granularity: str | None = None  # decode forwards' region granularity (None: granularity)
     dp_mode: str = "split"
     moe_a2a_cf: float = 0.0
     max_num_seqs: int = 16          # running requests per DP group
     min_chunk: int = 64             # seed scheduler: smallest prefill chunk (the AgentX scheduler has none)
+    host_kv_bytes: int = 0          # AgentX host-DRAM KV tier per rank (EngineConfig.host_kv_bytes; 0 = off)
     world: int = WORLD              # SPMD ranks (logical cores) per replica
     replicas: int = REPLICAS
     warmup_stall_s: float = WARMUP_STALL_S  # start-up stall limit (supervisor watchdog)
@@ -119,10 +124,11 @@ class Profile:
         return dict(
             layers=tuple(range(LAYERS)), world=self.world, tp=self.attn_tp, ep=self.moe_ep, dp_mode=self.dp_mode,
             moe_dispatch=self.moe_dispatch, tp_collective=self.tp_collective, moe_a2a_cf=self.moe_a2a_cf,
-            granularity=self.granularity, mtp_k=self.draft_tokens, prefill_buckets=tuple(self.prefill_buckets),
-            decode_buckets=tuple(self.decode_buckets), context_buckets=tuple(self.context_buckets),
-            num_slots=self.num_slots, num_blocks=self.num_blocks, kv_shards=self.kv_shards,
-            snapshot_bank=self.snapshot_bank, sample_k=self.sample_k)
+            granularity=self.granularity, decode_granularity=self.decode_granularity, mtp_k=self.draft_tokens,
+            prefill_buckets=tuple(self.prefill_buckets), decode_buckets=tuple(self.decode_buckets),
+            context_buckets=tuple(self.context_buckets), num_slots=self.num_slots, num_blocks=self.num_blocks,
+            kv_shards=self.kv_shards, snapshot_bank=self.snapshot_bank, sample_k=self.sample_k,
+            host_kv_bytes=self.host_kv_bytes)
 
     def scheduler_knobs(self) -> dict:
         return dict(max_num_seqs=self.max_num_seqs, max_batch_tokens=self.max_batch_tokens,
@@ -253,13 +259,28 @@ class AgentXFP8Profile(AgentXProfile):
     the mean 102k); admission queues the rest (whole-request KV reservation, agentx_scheduler.py).
     The routed experts are read as FP8 (`moe_routed` "fp8", AGENTX_2CHIP_IMPLS): the MoE regions' shared
     scratchpad is <= 201 MB (prefill, 8-group dequant; 67 MB at decode), where the whole-layer dequant needed
-    0.67-1.54 GB (bench_moe_fp8.py, j81); the j90 numbers above were measured with the whole-layer dequant. The fused HC
-    kernels (`hc_mix` "nki_fused") add 0.13 GB of weights per rank for their layouts (up^T zero-padded to 384
-    rows), also not in j90's numbers."""
+    0.67-1.54 GB (bench_moe_fp8.py, j81); the j90 numbers above were measured with the whole-layer dequant.
+    The fused HC kernels (`hc_mix` "nki_fused") add 0.13 GB of weights per rank for their layouts (up^T
+    zero-padded to 384 rows), also not in j90's numbers.
+
+    Host DRAM per rank: an 8 GiB host KV tier (`host_kv_bytes`; engine/host_kv.py, service/prefix_cache.py "Host
+    tier") keeps evicted prefix entries (all four QSA block rows of the rank's shard, 430,080 B per block, and the
+    entry's 14.9 MB GDN/PLE state) for a restore instead of a recompute. The arena is a hard cap that a busy replica
+    fills within minutes (its pages are committed on first write, so it does not show after warm-up). 12 GiB per rank
+    (96 GiB = 103 GB private per replica) fits the task's 150 GB private budget only while the replica's other private
+    memory stays <= 42 GB (150 - 103 - 5 margin); above that, 8 GiB (a CPU replay of the corpus at C16: prefix hit
+    0.834 at 8 GiB, 0.847 at 12 GiB, 0.556 without the tier). The other private memory is ~51 GB per replica (dry run
+    j90: RssAnon 6.2-6.6 GB per rank after warm-up), so 8 GiB: 64 GiB = 69 GB of tier, ~120 GB private in all. The
+    PLE table's pages are shared page cache, not private."""
     model: ClassVar[str] = FP8_MODEL
 
     chips: int = 2
     bench_concurrency: int = 16
+    # Decode at block granularity (13 regions per step, no mid-step wait; plan 11, decode_bench --profile), prefill at
+    # the profile's `granularity`. A block decode region holds 4 MoE layers, yet the shared scratchpad stays that of
+    # one layer region (0.805 GB at B 8/16 x C 16k-262k with the whole-layer dequant: the compiler reuses the buffer);
+    # each block decode shape loads ~30 MB more NEFF code and DMA rings than its layer regions (j75).
+    decode_granularity: str | None = "block"
 
     @property
     def model_dir(self) -> str:
@@ -272,7 +293,7 @@ class AgentXFP8Profile(AgentXProfile):
             model=self.model, weight_dtype="fp8-checkpoint", activation_dtype="bf16", kv_dtype="bf16",
             chips=self.chips, cores=CORES_PER_CHIP * self.chips, replicas=self.replicas,
             bench_concurrency=self.bench_concurrency, tp=self.attn_tp, dp=self.attn_dp, ep=self.moe_ep,
-            gdn_state_dtype="fp32", ple_table="host")
+            gdn_state_dtype="fp32", ple_table="host", decode_granularity=self.decode_granularity or self.granularity)
         return cfg
 
     def engine_kwargs(self) -> dict:
@@ -299,7 +320,7 @@ PROFILES = {
         num_blocks=11777, num_slots=24, kv_shards=4, snapshot_bank=24, sample_k=64, max_num_seqs=16,
         moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="reduce_scatter_all_gather", world=8,
         replicas=1, chips=2,
-        bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)}),
+        bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)}, host_kv_bytes=8 << 30),
 }
 
 
