@@ -13,9 +13,9 @@
 
 *GLM-5.3-Flash tokens per dollar vs. interactivity: 8k/1k at median interactivity (left), AgentX at P90 interactivity (right); 8x H100 / 8x H200 are SemiAnalysis InferenceX baselines.*
 
-![Amazon Ergo on AgentX: 16x Trn2 vs. 8x H200](docs/assets/ergo_agentx_pareto.svg)
+![Amazon Ergo on AgentX: Trn2 vs. H200 and H100 (GPU data: SemiAnalysis InferenceX)](docs/assets/ergo_agentx_pareto.svg)
 
-*Amazon Ergo tokens per dollar vs. interactivity: AgentX at P90 interactivity, C1 and C32; the 8x H200 baseline runs vLLM (Marlin MXFP4 + Ergo-dspark).*
+*Amazon Ergo tokens per dollar vs. interactivity: AgentX at P90 interactivity; H100 / H200 are SemiAnalysis InferenceX baselines (vLLM, FP4 + DSPARK, Pareto-frontier points).*
 
 ---
 
